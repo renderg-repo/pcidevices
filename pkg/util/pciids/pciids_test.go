@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jaypipes/ghw"
 	"github.com/jaypipes/ghw/pkg/pci"
 	ghwutil "github.com/jaypipes/ghw/pkg/util"
 	"github.com/jaypipes/pcidb"
@@ -204,4 +205,64 @@ func TestApplyCustomOverridesEnvLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "huawei.com/ASCEND_950PR", resolveResourceName(db, "19e5", "d805"))
 	require.Equal(t, "nvidia.com/22bb", resolveResourceName(db, "10de", "22bb"))
+
+	// 3. Directory path for CUSTOM_PCI_IDS_PATH safely falls back to baseline.
+	t.Setenv(EnvPCIDBPath, basePath)
+	t.Setenv(EnvCustomPCIIDs, tmpDir)
+	ApplyCustomOverrides()
+	require.Equal(t, basePath, os.Getenv(EnvPCIDBPath))
+}
+
+func TestOversizedLinesSkippedWithoutTruncatingVendorsOrClassesAndGHWEndToEnd(t *testing.T) {
+	basePath := baselinePCIIDsPath(t)
+	tmpDir := t.TempDir()
+
+	hugeName := strings.Repeat("X", 70*1024)
+	customContent := strings.Join([]string{
+		"19e5  Huawei Technologies Co., Ltd.",
+		"\td805  Ascend 950PR",
+		"\t\t19e5 0100  " + hugeName,
+		"\td806  " + hugeName,
+		"f9e8  Acme Accelerator Corp",
+		"\t1234  Acme Tensor X1",
+	}, "\n") + "\n"
+
+	customPath := filepath.Join(tmpDir, "oversized.ids")
+	require.NoError(t, os.WriteFile(customPath, []byte(customContent), 0644))
+
+	mergedPath, err := MergeAndVerify(basePath, customPath, tmpDir)
+	require.NoError(t, err)
+	require.NotEqual(t, basePath, mergedPath)
+
+	db, err := pcidb.New(pcidb.WithDirectPath(mergedPath))
+	require.NoError(t, err)
+	require.NotEmpty(t, db.Classes, "oversized custom lines must not truncate PCI class blocks")
+	require.NotNil(t, db.Products["19e5d805"])
+	require.Nil(t, db.Products["19e5d806"], "oversized device line must be skipped")
+	require.Empty(t, db.Products["19e5d805"].Subsystems, "oversized subdevice line must be skipped")
+	require.Equal(t, "acme.com/ACME_TENSOR_X1", resolveResourceName(db, "f9e8", "1234"))
+
+	// Real ghw.PCI() reading merged PCIDB_PATH via synthetic sysfs chroot:
+	// verify unknown product fallback (10de:22bb -> nvidia.com/22bb) and custom 19e5:d805 resolution.
+	t.Setenv(EnvPCIDBPath, mergedPath)
+	t.Setenv("GHW_DISABLE_WARNINGS", "1")
+	chroot := filepath.Join(tmpDir, "chroot")
+	devAudioDir := filepath.Join(chroot, "sys", "bus", "pci", "devices", "0000:04:00.1")
+	devAscendDir := filepath.Join(chroot, "sys", "bus", "pci", "devices", "0000:05:00.0")
+	require.NoError(t, os.MkdirAll(devAudioDir, 0755))
+	require.NoError(t, os.MkdirAll(devAscendDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(devAudioDir, "modalias"), []byte("pci:v000010DEd000022BBsv00000000sd00000000bc04sc03i00\n"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(devAscendDir, "modalias"), []byte("pci:v000019E5d0000D805sv000019E5sd00000100bc12sc00i00\n"), 0644))
+
+	pciInfo, err := ghw.PCI(ghw.WithChroot(chroot))
+	require.NoError(t, err)
+
+	got := make(map[string]string)
+	for _, dev := range pciInfo.Devices {
+		var status v1beta1.PCIDeviceStatus
+		status.Update(dev, "node1", map[string]int{dev.Address: 10})
+		got[dev.Address] = status.ResourceName
+	}
+	require.Equal(t, "nvidia.com/22bb", got["0000:04:00.1"])
+	require.Equal(t, "huawei.com/ASCEND_950PR", got["0000:05:00.0"])
 }

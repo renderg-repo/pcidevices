@@ -485,18 +485,29 @@ func TestSupervisorKubeletRestartMultiSubscriberAndSocketOwnership(t *testing.T)
 	require.NoError(t, err)
 	require.Len(t, r2.Devices, 1)
 
-	// Trigger health drop -> BOTH subscribers must receive Unhealthy.
+	// Trigger health drop -> BOTH subscribers must receive Unhealthy (bounded with timeout so Recv never hangs).
 	fh.setCharDevice(filepath.Join(hostRoot, vfioDevicePath, "114"), false)
 	waitHealthy := func(stream pluginapi.DevicePlugin_ListAndWatchClient, want string) {
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			msg, recvErr := stream.Recv()
-			require.NoError(t, recvErr)
-			if len(msg.Devices) == 1 && msg.Devices[0].Health == want {
-				return
+		done := make(chan error, 1)
+		go func() {
+			for {
+				msg, recvErr := stream.Recv()
+				if recvErr != nil {
+					done <- recvErr
+					return
+				}
+				if len(msg.Devices) == 1 && msg.Devices[0].Health == want {
+					done <- nil
+					return
+				}
 			}
+		}()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for health=%s", want)
 		}
-		t.Fatalf("timed out waiting for health=%s", want)
 	}
 	waitHealthy(s1, pluginapi.Unhealthy)
 	waitHealthy(s2, pluginapi.Unhealthy)
@@ -626,18 +637,19 @@ func TestConcurrentAddRemoveAllocateStopRaceFree(t *testing.T) {
 		t.Fatal("timed out waiting for registration")
 	}
 
+	// Verify Stop() works cleanly while concurrent Add/Remove/Allocate/GetPreferredAllocation are in flight.
 	var wg sync.WaitGroup
 	wg.Add(4)
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 30; i++ {
+		for i := 0; i < 40; i++ {
 			_, _ = dp.AddDevice(pd2, pdc2)
 			_ = dp.RemoveDevice(pd2, pdc2)
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 30; i++ {
+		for i := 0; i < 40; i++ {
 			_, _ = dp.Allocate(context.Background(), &pluginapi.AllocateRequest{
 				ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIDs: []string{"0000:01:00.0"}}},
 			})
@@ -645,7 +657,7 @@ func TestConcurrentAddRemoveAllocateStopRaceFree(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 30; i++ {
+		for i := 0; i < 40; i++ {
 			_ = dp.ActiveClaimCount()
 			_ = dp.GetCount()
 			_ = dp.GetPCIDevices()
@@ -654,7 +666,7 @@ func TestConcurrentAddRemoveAllocateStopRaceFree(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 30; i++ {
+		for i := 0; i < 40; i++ {
 			_, _ = dp.GetPreferredAllocation(context.Background(), &pluginapi.PreferredAllocationRequest{
 				ContainerRequests: []*pluginapi.ContainerPreferredAllocationRequest{
 					{AvailableDeviceIDs: []string{"0000:01:00.0"}, AllocationSize: 1},
@@ -662,6 +674,176 @@ func TestConcurrentAddRemoveAllocateStopRaceFree(t *testing.T) {
 			})
 		}
 	}()
-	wg.Wait()
+	time.Sleep(5 * time.Millisecond)
 	require.NoError(t, dp.Stop())
+	wg.Wait()
+}
+
+func TestR1Regressions(t *testing.T) {
+	const resName = "nvidia.com/GA102_GEFORCE_RTX_3090"
+
+	// 1. Codex R1-P1-5: Create/AddDevice/RemoveDevice reject address mismatch between pd and pdc.
+	pdMismatch := &v1beta1.PCIDevice{Status: v1beta1.PCIDeviceStatus{Address: "0000:04:00.0", ResourceName: resName}}
+	pdcMismatch := &v1beta1.PCIDeviceClaim{Spec: v1beta1.PCIDeviceClaimSpec{Address: "0000:85:00.0"}}
+	_, _, err := Create(context.Background(), resName, pdMismatch, pdcMismatch)
+	require.Error(t, err)
+	dpCheck := newPCIDevicePluginWithHandler(context.Background(), nil, resName, newFakeDeviceHandler())
+	_, err = dpCheck.AddDevice(pdMismatch, pdcMismatch)
+	require.Error(t, err)
+	require.Error(t, dpCheck.RemoveDevice(pdMismatch, pdcMismatch))
+
+	// 2. Codex R1-P1-3: Multi-device Allocate rejects whole request if earlier device is removed while probing second.
+	fhMulti := newFakeDeviceHandler()
+	hostRoot := "/host/proc/1/root"
+	fhMulti.setDevice(hostRoot, "0000:04:00.0", "114", "vfio-pci", 0, true)
+	fhMulti.setDevice(hostRoot, "0000:85:00.0", "18", "vfio-pci", 1, true)
+	dpMulti := newPCIDevicePluginWithHandler(context.Background(), []*PCIDevice{
+		{pciID: "0000:04:00.0", pciAddress: "0000:04:00.0", iommuGroup: "114", driver: "vfio-pci"},
+		{pciID: "0000:85:00.0", pciAddress: "0000:85:00.0", iommuGroup: "18", driver: "vfio-pci"},
+	}, resName, fhMulti)
+	dpMulti.deviceRoot = hostRoot
+	fhMulti.mu.Lock()
+	fhMulti.probeHook = func(addr string) {
+		if addr == "0000:85:00.0" {
+			_ = dpMulti.RemoveDevice(nil, &v1beta1.PCIDeviceClaim{Spec: v1beta1.PCIDeviceClaimSpec{Address: "0000:04:00.0"}})
+		}
+	}
+	fhMulti.mu.Unlock()
+	_, err = dpMulti.Allocate(context.Background(), &pluginapi.AllocateRequest{
+		ContainerRequests: []*pluginapi.ContainerAllocateRequest{
+			{DevicesIDs: []string{"0000:04:00.0", "0000:85:00.0"}},
+		},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "multi-device allocation")
+
+	// 3. AGY R1-P1-3 + Codex R1-P2-1: Slow reconcileDeviceHealth must NOT overwrite fresher AddDevice state.
+	fhSlow := newFakeDeviceHandler()
+	fhSlow.setDevice(hostRoot, "0000:04:00.0", "118", "vfio-pci", 0, false)
+	dpSlow := newPCIDevicePluginWithHandler(context.Background(), []*PCIDevice{
+		{pciID: "0000:04:00.0", pciAddress: "0000:04:00.0", iommuGroup: "118", driver: "vfio-pci"},
+	}, resName, fhSlow)
+	dpSlow.deviceRoot = hostRoot
+
+	inSlowProbe := make(chan struct{})
+	releaseSlowProbe := make(chan struct{})
+	var hooked int32
+	fhSlow.mu.Lock()
+	fhSlow.probeHook = func(addr string) {
+		if addr == "0000:04:00.0" && atomic.CompareAndSwapInt32(&hooked, 0, 1) {
+			close(inSlowProbe)
+			<-releaseSlowProbe
+		}
+	}
+	fhSlow.mu.Unlock()
+
+	reconcileDone := make(chan struct{})
+	go func() {
+		defer close(reconcileDone)
+		dpSlow.reconcileDeviceHealth()
+	}()
+	<-inSlowProbe
+
+	// Fresher AddDevice updates device to live group 114 + Healthy while slow reconcileDeviceHealth is mid-probe.
+	fhSlow.setDevice(hostRoot, "0000:04:00.0", "114", "vfio-pci", 0, true)
+	ready, addErr := dpSlow.AddDevice(
+		&v1beta1.PCIDevice{Status: v1beta1.PCIDeviceStatus{Address: "0000:04:00.0", ResourceName: resName, KernelDriverInUse: "vfio-pci"}},
+		&v1beta1.PCIDeviceClaim{Spec: v1beta1.PCIDeviceClaimSpec{Address: "0000:04:00.0"}},
+	)
+	require.NoError(t, addErr)
+	require.True(t, ready)
+
+	close(releaseSlowProbe)
+	<-reconcileDone
+
+	grp, claimed := dpSlow.GetCachedIOMMUGroup("0000:04:00.0")
+	require.True(t, claimed)
+	require.Equal(t, "114", grp, "slow reconcileDeviceHealth must NOT overwrite newer AddDevice group")
+	require.Equal(t, 1, dpSlow.GetCount(), "slow reconcileDeviceHealth must NOT overwrite newer Healthy state")
+
+	// 4. Codex R1-P1-1: Refuse to unlink active listener socket; clean up dead stale socket.
+	dir := t.TempDir()
+	activeSock := filepath.Join(dir, "active.sock")
+	activeLis, err := net.Listen("unix", activeSock)
+	require.NoError(t, err)
+	defer activeLis.Close()
+	go func() {
+		for {
+			c, aErr := activeLis.Accept()
+			if aErr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	activeInfo, err := os.Stat(activeSock)
+	require.NoError(t, err)
+
+	dpActive := newPCIDevicePluginWithHandler(context.Background(), nil, resName, newFakeDeviceHandler())
+	dpActive.socketPath = activeSock
+	dpActive.backoff = []time.Duration{20 * time.Millisecond}
+	require.Error(t, dpActive.prepareSocketPathForListen(), "must refuse to unlink socket served by active listener")
+	curInfo, err := os.Stat(activeSock)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(activeInfo, curInfo), "active listener socket must stay untouched")
+
+	// Dead stale socket file (listener closed) IS cleaned up cleanly.
+	staleSock := filepath.Join(dir, "stale.sock")
+	staleLis, err := net.Listen("unix", staleSock)
+	require.NoError(t, err)
+	if ul, ok := staleLis.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+	require.NoError(t, staleLis.Close())
+	dpActive.socketPath = staleSock
+	require.NoError(t, dpActive.prepareSocketPathForListen())
+	_, statErr := os.Stat(staleSock)
+	require.True(t, errors.Is(statErr, os.ErrNotExist), "dead stale socket must be cleaned up")
+
+	// 5. Codex R1-P1-2 + Dynamic /dev/vfio directory creation recovery.
+	dir2 := t.TempDir()
+	dynRoot := filepath.Join(dir2, "hostroot")
+	kubeletSock, regSrv := startFakeKubelet(t, dir2, 0)
+	fhDyn := newFakeDeviceHandler()
+	fhDyn.setDevice(dynRoot, "0000:04:00.0", "114", "vfio-pci", 0, false)
+
+	dpDyn := newPCIDevicePluginWithHandler(context.Background(), []*PCIDevice{
+		{pciID: "0000:04:00.0", pciAddress: "0000:04:00.0", iommuGroup: "114", driver: "vfio-pci"},
+	}, resName, fhDyn)
+	dpDyn.socketPath = filepath.Join(dir2, "kubevirt-dyn.sock")
+	dpDyn.kubeletSocket = kubeletSock
+	dpDyn.deviceRoot = dynRoot
+	dpDyn.healthCheckInterval = 25 * time.Millisecond
+	dpDyn.backoff = []time.Duration{15 * time.Millisecond}
+	dpDyn.StartAsync(context.Background())
+
+	select {
+	case <-regSrv.regCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for dynamic vfio plugin registration")
+	}
+	require.Equal(t, 0, dpDyn.GetCount())
+
+	// Dynamically create <dynRoot>/dev/vfio and mark VFIO char device ready -> watcher re-attaches and marks Healthy!
+	require.NoError(t, os.MkdirAll(filepath.Join(dynRoot, "dev", "vfio"), 0755))
+	fhDyn.setDevice(dynRoot, "0000:04:00.0", "114", "vfio-pci", 0, true)
+	require.Eventually(t, func() bool {
+		return dpDyn.GetCount() == 1
+	}, 3*time.Second, 20*time.Millisecond, "plugin must recover Healthy after /dev/vfio dir is dynamically created")
+
+	// Open raw Unix connection without sending HTTP/2 preface -> Stop() must still finish within 5s!
+	rawConn, err := net.Dial("unix", dpDyn.socketPath)
+	require.NoError(t, err)
+	defer rawConn.Close()
+
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- dpDyn.Stop()
+	}()
+	select {
+	case sErr := <-stopDone:
+		require.NoError(t, sErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop() blocked longer than 5s with a stalled raw Unix handshake connection")
+	}
 }

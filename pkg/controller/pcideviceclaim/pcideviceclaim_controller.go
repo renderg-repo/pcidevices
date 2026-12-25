@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/rancher/wrangler/pkg/relatedresource"
 	"github.com/sirupsen/logrus"
@@ -27,10 +28,11 @@ import (
 )
 
 const (
-	vfioPCIDriver     = "vfio-pci"
-	DefaultNS         = "kubevirt"
-	KubevirtCR        = "kubevirt"
-	vfioPCIDriverPath = "/sys/bus/pci/drivers/vfio-pci"
+	vfioPCIDriver        = "vfio-pci"
+	DefaultNS            = "kubevirt"
+	KubevirtCR           = "kubevirt"
+	vfioPCIDriverPath    = "/sys/bus/pci/drivers/vfio-pci"
+	syncGateRequeueDelay = 2 * time.Second
 )
 
 type Controller struct {
@@ -47,6 +49,7 @@ type Handler struct {
 	lock                 sync.Mutex
 	resourceLocks        map[string]*sync.Mutex
 	devicePlugins        map[string]*deviceplugins.PCIDevicePlugin
+	addrToResource       map[string]string
 	permitHostDeviceFn   func(pd *v1beta1.PCIDevice) error
 	attemptEnableFn      func(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDeviceClaim) error
 	disablePassthroughFn func(pd *v1beta1.PCIDevice) error
@@ -68,6 +71,47 @@ func (h *Handler) getResourceLock(resourceName string) *sync.Mutex {
 	return mu
 }
 
+// lockResourcesOrdered acquires per-resource mutexes in lexicographical order to prevent lock cycles.
+func (h *Handler) lockResourcesOrdered(r1, r2 string) func() {
+	if r1 == "" || r1 == r2 {
+		mu := h.getResourceLock(r2)
+		mu.Lock()
+		return mu.Unlock
+	}
+	first, second := r1, r2
+	if second < first {
+		first, second = second, first
+	}
+	mu1 := h.getResourceLock(first)
+	mu2 := h.getResourceLock(second)
+	mu1.Lock()
+	mu2.Lock()
+	return func() {
+		mu2.Unlock()
+		mu1.Unlock()
+	}
+}
+
+// lockForAddressMigration locks both the address's previous resource (if any) and targetResource in
+// lexicographical order, re-checking addrToResource after locking so concurrent migrations serialize cleanly.
+func (h *Handler) lockForAddressMigration(canonicalAddr, targetResource string) (string, func()) {
+	for {
+		h.lock.Lock()
+		oldRes := h.addrToResource[canonicalAddr]
+		h.lock.Unlock()
+
+		unlock := h.lockResourcesOrdered(oldRes, targetResource)
+
+		h.lock.Lock()
+		curOld := h.addrToResource[canonicalAddr]
+		h.lock.Unlock()
+		if curOld == oldRes {
+			return oldRes, unlock
+		}
+		unlock()
+	}
+}
+
 func Register(ctx context.Context, management *config.FactoryManager) error {
 	pdcClient := management.DeviceFactory.Devices().V1beta1().PCIDeviceClaim()
 	pdClient := management.DeviceFactory.Devices().V1beta1().PCIDevice()
@@ -82,14 +126,15 @@ func Register(ctx context.Context, management *config.FactoryManager) error {
 	}
 
 	handler := &Handler{
-		ctx:           ctx,
-		pdcClient:     pdcClient,
-		pdClient:      pdClient,
-		nodeName:      nodeName,
-		virtClient:    virtClient,
-		syncGate:      management.InitialSyncGate,
-		resourceLocks: make(map[string]*sync.Mutex),
-		devicePlugins: make(map[string]*deviceplugins.PCIDevicePlugin),
+		ctx:            ctx,
+		pdcClient:      pdcClient,
+		pdClient:       pdClient,
+		nodeName:       nodeName,
+		virtClient:     virtClient,
+		syncGate:       management.InitialSyncGate,
+		resourceLocks:  make(map[string]*sync.Mutex),
+		devicePlugins:  make(map[string]*deviceplugins.PCIDevicePlugin),
+		addrToResource: make(map[string]string),
 	}
 
 	pdcClient.OnRemove(ctx, "PCIDeviceClaimOnRemove", handler.OnRemove)
@@ -115,45 +160,67 @@ func (h *Handler) OnRemove(_ string, pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCID
 		return pdc, fmt.Errorf("controller %s cannot process claims for node %s", h.nodeName, pdc.Spec.NodeName)
 	}
 
-	// Get PCIDevice for the PCIDeviceClaim
-	pd, err := h.getPCIDeviceForClaim(pdc)
+	// Get PCIDevice for the PCIDeviceClaim and verify node/address identity consistency.
+	pd, canonicalAddr, err := h.getValidatedPCIDeviceForClaim(pdc)
 	if err != nil {
 		logrus.Errorf("Error getting claim's device: %s", err)
 		return pdc, err
 	}
+	pdNorm := pd.DeepCopy()
+	pdNorm.Status.Address = canonicalAddr
+	pdcNorm := pdc.DeepCopy()
+	pdcNorm.Spec.Address = canonicalAddr
 
-	resourceName := pd.Status.ResourceName
-	resLock := h.getResourceLock(resourceName)
-	resLock.Lock()
-	defer resLock.Unlock()
+	resourceName := pdNorm.Status.ResourceName
+	trackedRes, unlock := h.lockForAddressMigration(canonicalAddr, resourceName)
+	defer unlock()
 
 	// Disable PCI Passthrough by unbinding from the vfio-pci device driver
 	if h.disablePassthroughFn != nil {
-		err = h.disablePassthroughFn(pd)
+		err = h.disablePassthroughFn(pdNorm)
 	} else {
-		err = h.disablePassthrough(pd)
+		err = h.disablePassthrough(pdNorm)
 	}
 	if err != nil {
 		return pdc, err
 	}
 
-	h.lock.Lock()
-	dp := deviceplugins.Find(resourceName, h.devicePlugins)
-	h.lock.Unlock()
-
-	if dp != nil {
-		if err := dp.RemoveDevice(pd, pdc); err != nil {
-			return pdc, err
+	removeFromPlugin := func(res string) error {
+		if res == "" {
+			return nil
+		}
+		h.lock.Lock()
+		dp := deviceplugins.Find(res, h.devicePlugins)
+		h.lock.Unlock()
+		if dp == nil {
+			return nil
+		}
+		if err := dp.RemoveDevice(pdNorm, pdcNorm); err != nil {
+			return err
 		}
 		if dp.ActiveClaimCount() == 0 {
 			h.lock.Lock()
-			delete(h.devicePlugins, resourceName)
+			delete(h.devicePlugins, res)
 			h.lock.Unlock()
 			if err := dp.Stop(); err != nil {
-				return pdc, err
+				return err
 			}
 		}
+		return nil
 	}
+
+	if err := removeFromPlugin(resourceName); err != nil {
+		return pdc, err
+	}
+	if trackedRes != "" && trackedRes != resourceName {
+		if err := removeFromPlugin(trackedRes); err != nil {
+			return pdc, err
+		}
+	}
+	h.lock.Lock()
+	delete(h.addrToResource, canonicalAddr)
+	h.lock.Unlock()
+
 	return pdc, nil
 }
 
@@ -326,25 +393,30 @@ func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim
 	}
 	if h.syncGate != nil && !h.syncGate.IsReady() {
 		logrus.Debugf("deferring PCIDeviceClaim %s reconcile until initial PCIDevice sync completes", pdc.Name)
+		if h.pdcClient != nil {
+			h.pdcClient.EnqueueAfter(pdc.Name, syncGateRequeueDelay)
+		}
 		return pdc, nil
 	}
 
 	pdcCopy := pdc.DeepCopy()
-	// Get the PCIDevice object for the PCIDeviceClaim
-	pd, err := h.getPCIDeviceForClaim(pdc)
-	if pd == nil {
+	// Get the PCIDevice object for the PCIDeviceClaim and validate node/address identity.
+	pd, canonicalAddr, err := h.getValidatedPCIDeviceForClaim(pdc)
+	if err != nil || pd == nil {
 		return pdc, err
 	}
+	pdNorm := pd.DeepCopy()
+	pdNorm.Status.Address = canonicalAddr
+	pdcCopy.Spec.Address = canonicalAddr
 
-	resourceName := pd.Status.ResourceName
-	resLock := h.getResourceLock(resourceName)
-	resLock.Lock()
-	defer resLock.Unlock()
+	resourceName := pdNorm.Status.ResourceName
+	oldResource, unlock := h.lockForAddressMigration(canonicalAddr, resourceName)
+	defer unlock()
 
 	if h.permitHostDeviceFn != nil {
-		err = h.permitHostDeviceFn(pd)
+		err = h.permitHostDeviceFn(pdNorm)
 	} else {
-		err = h.permitHostDeviceInKubeVirt(pd)
+		err = h.permitHostDeviceInKubeVirt(pdNorm)
 	}
 	if err != nil {
 		return pdc, fmt.Errorf("error updating kubevirt CR: %v", err)
@@ -352,12 +424,35 @@ func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim
 
 	// Enable PCI Passthrough on the device by binding it to vfio-pci driver
 	if h.attemptEnableFn != nil {
-		err = h.attemptEnableFn(pd, pdcCopy)
+		err = h.attemptEnableFn(pdNorm, pdcCopy)
 	} else {
-		err = h.attemptToEnablePassthrough(pd, pdcCopy)
+		err = h.attemptToEnablePassthrough(pdNorm, pdcCopy)
 	}
 	if err != nil {
 		return pdc, err
+	}
+
+	// If the device's resourceName changed (e.g. pci.ids update), cleanly migrate it out of the old plugin first.
+	if oldResource != "" && oldResource != resourceName {
+		h.lock.Lock()
+		oldDP := deviceplugins.Find(oldResource, h.devicePlugins)
+		h.lock.Unlock()
+		if oldDP != nil {
+			if remErr := oldDP.RemoveDevice(pdNorm, pdcCopy); remErr != nil {
+				return pdc, remErr
+			}
+			if oldDP.ActiveClaimCount() == 0 {
+				h.lock.Lock()
+				delete(h.devicePlugins, oldResource)
+				h.lock.Unlock()
+				if stopErr := oldDP.Stop(); stopErr != nil {
+					return pdc, stopErr
+				}
+			}
+		}
+		h.lock.Lock()
+		delete(h.addrToResource, canonicalAddr)
+		h.lock.Unlock()
 	}
 
 	h.lock.Lock()
@@ -366,12 +461,12 @@ func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim
 
 	var ready bool
 	if dp == nil {
-		dp, ready, err = h.createDevicePlugin(pd, pdcCopy)
+		dp, ready, err = h.createDevicePlugin(pdNorm, pdcCopy)
 		if err != nil {
 			return pdc, err
 		}
 	} else {
-		ready, err = dp.AddDevice(pd, pdcCopy)
+		ready, err = dp.AddDevice(pdNorm, pdcCopy)
 		if !dp.Started() {
 			if startErr := h.startDevicePlugin(dp); startErr != nil {
 				return pdc, startErr
@@ -381,13 +476,21 @@ func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim
 			return pdc, err
 		}
 	}
+	if dp != nil {
+		h.lock.Lock()
+		if h.addrToResource == nil {
+			h.addrToResource = make(map[string]string)
+		}
+		h.addrToResource[canonicalAddr] = resourceName
+		h.lock.Unlock()
+	}
 	if !ready {
-		return pdc, fmt.Errorf("device %s for claim %s is not ready in live VFIO yet", pd.Status.Address, pdc.Name)
+		return pdc, fmt.Errorf("device %s for claim %s is not ready in live VFIO yet", canonicalAddr, pdc.Name)
 	}
 
 	if !pdcCopy.Status.PassthroughEnabled {
 		pdcCopy.Status.PassthroughEnabled = true
-		pdcCopy.Status.KernelDriverToUnbind = pd.Status.KernelDriverInUse
+		pdcCopy.Status.KernelDriverToUnbind = pdNorm.Status.KernelDriverInUse
 		return h.pdcClient.UpdateStatus(pdcCopy)
 	}
 
@@ -467,6 +570,40 @@ func reconcileKubevirtCR(kvObj *kubevirtv1.KubeVirt, pd *v1beta1.PCIDevice) *kub
 		kv.Spec.Configuration.PermittedHostDevices.PciHostDevices = append(permittedPCIDevices, devToPermit)
 	}
 	return kv
+}
+
+func validateClaimDeviceBinding(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDeviceClaim) (string, error) {
+	if pd == nil || pdc == nil {
+		return "", errors.New("PCIDevice or PCIDeviceClaim is nil")
+	}
+	if pd.Status.NodeName != "" && pdc.Spec.NodeName != "" && pd.Status.NodeName != pdc.Spec.NodeName {
+		return "", fmt.Errorf("PCIDevice %s node %q does not match claim %s node %q", pd.Name, pd.Status.NodeName, pdc.Name, pdc.Spec.NodeName)
+	}
+	pdAddr := strings.TrimSpace(pd.Status.Address)
+	pdcAddr := strings.TrimSpace(pdc.Spec.Address)
+	if pdAddr != "" && pdcAddr != "" && pdAddr != pdcAddr {
+		return "", fmt.Errorf("PCIDevice %s address %q does not match claim %s address %q", pd.Name, pdAddr, pdc.Name, pdcAddr)
+	}
+	addr := pdAddr
+	if addr == "" {
+		addr = pdcAddr
+	}
+	if addr == "" {
+		return "", fmt.Errorf("canonical PCI address is empty for claim %s", pdc.Name)
+	}
+	return addr, nil
+}
+
+func (h *Handler) getValidatedPCIDeviceForClaim(pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCIDevice, string, error) {
+	pd, err := h.getPCIDeviceForClaim(pdc)
+	if err != nil {
+		return nil, "", err
+	}
+	canonicalAddr, err := validateClaimDeviceBinding(pd, pdc)
+	if err != nil {
+		return nil, "", err
+	}
+	return pd, canonicalAddr, nil
 }
 
 func (h *Handler) getPCIDeviceForClaim(pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCIDevice, error) {

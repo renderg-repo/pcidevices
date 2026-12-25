@@ -199,4 +199,25 @@ func TestReconcileNodeDevicesInitialSyncOrderAndOnceSemantics(t *testing.T) {
 	_, err = h.reconcileNodeDevices("node1", node)
 	require.NoError(t, err)
 	require.Equal(t, 1, orphanCalls)
+
+	// 4. If fallback already opened the gate before first sync, late sync must NEVER run orphan cleanup.
+	lateGate := config.NewInitialSyncGate()
+	require.True(t, lateGate.MarkReadyFallback())
+	lateOrphanCalls := 0
+	hLate := &handler{
+		nodeName:                 "node1",
+		syncGate:                 lateGate,
+		pciDeviceClaimController: pdcCtl,
+		nodeCtl:                  &stubNodeCtl{},
+		pciListFn:                func() (*ghw.PCIInfo, error) { return &ghw.PCIInfo{}, nil },
+		skipManagedNICFn:         func(string) ([]string, error) { return nil, nil },
+		postPCIReconcileFn:       func() error { return nil },
+		reconcilePCIFn:           func(string, *ghw.PCIInfo, []string) (map[string]bool, error) { return map[string]bool{}, nil },
+		orphanCleanupFn: func() func(map[string]bool) {
+			return func(map[string]bool) { lateOrphanCalls++ }
+		},
+	}
+	_, err = hLate.reconcileNodeDevices("node1", node)
+	require.NoError(t, err)
+	require.Equal(t, 0, lateOrphanCalls, "late initial sync must not run orphan cleanup after fallback opened gate")
 }

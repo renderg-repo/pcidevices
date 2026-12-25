@@ -59,8 +59,10 @@ func (h *Handler) ReconcilePCIDevices(nodename string) (map[string]bool, error) 
 	iommuGroupMap := iommu.GroupMapForPCIDevices(iommuGroupPaths)
 
 	commonLabels := map[string]string{"nodename": nodename}
-	setOfRealPCIAddrs := make(map[string]bool)
+	seenCRNames := make(map[string]bool)
 	failedAddrs := make(map[string]bool)
+	totalDevices := 0
+	succeededDevices := 0
 	var firstErr error
 	recordDevErr := func(addr string, devErr error) {
 		failedAddrs[addr] = true
@@ -73,8 +75,9 @@ func (h *Handler) ReconcilePCIDevices(nodename string) (map[string]bool, error) 
 		if containsString(h.skipAddresses, dev.Address) {
 			continue
 		}
-		setOfRealPCIAddrs[dev.Address] = true
+		totalDevices++
 		name := v1beta1.PCIDeviceNameForHostname(dev.Address, nodename)
+		seenCRNames[name] = true
 		devCR, err := h.client.Get(name, metav1.GetOptions{})
 		if err != nil {
 			if apierrors.IsNotFound(err) {
@@ -116,9 +119,17 @@ func (h *Handler) ReconcilePCIDevices(nodename string) (map[string]bool, error) 
 			recordDevErr(dev.Address, err)
 			continue
 		}
+		succeededDevices++
 	}
 
-	// remove non-existent devices
+	// If every device failed (e.g., apiserver 503 on startup), return nil failedAddrs so
+	// initial sync barrier does not prematurely burn its one-shot completion.
+	if totalDevices > 0 && succeededDevices == 0 {
+		return nil, firstErr
+	}
+
+	// remove non-existent devices using canonical CR name so newly created CRs whose
+	// initial UpdateStatus failed (Status.Address == "") are never deleted.
 	selector := labels.SelectorFromValidatedSet(commonLabels)
 	pdList, err := h.client.List(metav1.ListOptions{LabelSelector: selector.String()})
 	if err != nil {
@@ -131,7 +142,7 @@ func (h *Handler) ReconcilePCIDevices(nodename string) (map[string]bool, error) 
 
 	var deleteList []v1beta1.PCIDevice
 	for _, v := range pdList.Items {
-		if ok := setOfRealPCIAddrs[v.Status.Address]; !ok {
+		if !seenCRNames[v.Name] {
 			deleteList = append(deleteList, v)
 		}
 	}

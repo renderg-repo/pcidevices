@@ -49,6 +49,8 @@ const (
 	vfioDriverName             = "vfio-pci"
 	connectionTimeout          = 120 * time.Second
 	registerTimeout            = 30 * time.Second
+	grpcHandshakeTimeout       = 2 * time.Second
+	socketActiveDialTimeout    = 200 * time.Millisecond
 	deregisterGraceTimeout     = 1 * time.Second
 	defaultHealthCheckInterval = 15 * time.Second
 	PCIResourcePrefix          = "PCI_RESOURCE"
@@ -77,6 +79,7 @@ type managedDevice struct {
 	health     string
 	claimed    bool
 	claimGen   uint64
+	stateSeq   uint64
 }
 
 // DeviceStarter is retained for compatibility with vgpu_device_manager.go.
@@ -154,6 +157,7 @@ func newPCIDevicePluginWithHandler(
 			health:     pluginapi.Unhealthy,
 			claimed:    true,
 			claimGen:   1,
+			stateSeq:   1,
 		}
 	}
 
@@ -442,10 +446,10 @@ func (dp *PCIDevicePlugin) runSupervisor(runCtx context.Context, runCancel conte
 		}
 
 		epochCtx, epochCancel := context.WithCancel(runCtx)
-		socketRemovedCh := make(chan struct{}, 1)
+		socketEventCh := make(chan socketWatchEvent, 1)
 
-		if err := dp.cleanupStaleSocket(); err != nil {
-			logrus.Errorf("device plugin %s failed to clean stale socket %s: %v", dp.resourceName, dp.socketPath, err)
+		if err := dp.prepareSocketPathForListen(); err != nil {
+			logrus.Errorf("device plugin %s failed to prepare socket %s: %v", dp.resourceName, dp.socketPath, err)
 			epochCancel()
 			if !sleepBackoff() {
 				return
@@ -477,7 +481,7 @@ func (dp *PCIDevicePlugin) runSupervisor(runCtx context.Context, runCancel conte
 			continue
 		}
 
-		server := grpc.NewServer()
+		server := grpc.NewServer(grpc.ConnectionTimeout(grpcHandshakeTimeout))
 		epochSrv := &epochDevicePluginServer{
 			dp:       dp,
 			epochCtx: epochCtx,
@@ -556,13 +560,21 @@ func (dp *PCIDevicePlugin) runSupervisor(runCtx context.Context, runCancel conte
 		healthDone := make(chan struct{})
 		go func() {
 			defer close(healthDone)
-			dp.runHealthLoop(epochCtx, ownedSockInfo, socketRemovedCh)
+			dp.runHealthLoop(epochCtx, ownedSockInfo, socketEventCh)
 		}()
 
 		select {
-		case <-socketRemovedCh:
-			logrus.Infof("device socket %s removed for %s, restarting epoch", dp.socketPath, dp.resourceName)
-			teardownEpoch(false, healthDone)
+		case ev := <-socketEventCh:
+			if ev == socketEventReplaced {
+				logrus.Warnf("device socket %s inode replaced for %s, exiting old epoch without unlinking newer socket", dp.socketPath, dp.resourceName)
+				teardownEpoch(false, healthDone)
+				if !sleepBackoff() {
+					return
+				}
+			} else {
+				logrus.Infof("device socket %s removed for %s, restarting epoch", dp.socketPath, dp.resourceName)
+				teardownEpoch(false, healthDone)
+			}
 		case serveErr := <-serveErrCh:
 			if IsChanClosed(dp.stopped) || runCtx.Err() != nil {
 				teardownEpoch(true, healthDone)
@@ -583,14 +595,21 @@ func (dp *PCIDevicePlugin) runSupervisor(runCtx context.Context, runCancel conte
 	}
 }
 
+type socketWatchEvent int
+
+const (
+	socketEventRemoved socketWatchEvent = iota + 1
+	socketEventReplaced
+)
+
 func (dp *PCIDevicePlugin) runHealthLoop(
 	epochCtx context.Context,
 	ownedSockInfo os.FileInfo,
-	socketRemovedCh chan<- struct{},
+	socketEventCh chan<- socketWatchEvent,
 ) {
-	signalSocketRemoved := func() {
+	signalSocketEvent := func(ev socketWatchEvent) {
 		select {
-		case socketRemovedCh <- struct{}{}:
+		case socketEventCh <- ev:
 		default:
 		}
 	}
@@ -598,13 +617,13 @@ func (dp *PCIDevicePlugin) runHealthLoop(
 		cur, err := os.Stat(dp.socketPath)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				signalSocketRemoved()
+				signalSocketEvent(socketEventRemoved)
 				return false
 			}
 			return true
 		}
 		if ownedSockInfo != nil && !os.SameFile(ownedSockInfo, cur) {
-			signalSocketRemoved()
+			signalSocketEvent(socketEventReplaced)
 			return false
 		}
 		return true
@@ -679,7 +698,10 @@ func (dp *PCIDevicePlugin) runHealthLoop(
 			}
 			cleanEventName := filepath.Clean(event.Name)
 			if cleanEventName == cleanSocketPath && event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
-				signalSocketRemoved()
+				if !checkSocketExists() {
+					return
+				}
+				signalSocketEvent(socketEventRemoved)
 				return
 			}
 			if cleanEventName == vfioDir && event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
@@ -706,12 +728,13 @@ func (dp *PCIDevicePlugin) reconcileDeviceHealth() {
 	type probeTarget struct {
 		addr string
 		gen  uint64
+		seq  uint64
 	}
 	dp.lock.Lock()
 	targets := make([]probeTarget, 0, len(dp.devices))
 	for _, d := range dp.devices {
 		if d.claimed {
-			targets = append(targets, probeTarget{addr: d.pciAddress, gen: d.claimGen})
+			targets = append(targets, probeTarget{addr: d.pciAddress, gen: d.claimGen, seq: d.stateSeq})
 		}
 	}
 	dp.lock.Unlock()
@@ -719,6 +742,7 @@ func (dp *PCIDevicePlugin) reconcileDeviceHealth() {
 	type probeOutcome struct {
 		addr      string
 		gen       uint64
+		seq       uint64
 		liveGroup string
 		ready     bool
 	}
@@ -728,6 +752,7 @@ func (dp *PCIDevicePlugin) reconcileDeviceHealth() {
 		outcomes = append(outcomes, probeOutcome{
 			addr:      t.addr,
 			gen:       t.gen,
+			seq:       t.seq,
 			liveGroup: liveGroup,
 			ready:     ready,
 		})
@@ -737,9 +762,10 @@ func (dp *PCIDevicePlugin) reconcileDeviceHealth() {
 	changed := false
 	for _, o := range outcomes {
 		d, ok := dp.devices[o.addr]
-		if !ok || !d.claimed || d.claimGen != o.gen {
+		if !ok || !d.claimed || d.claimGen != o.gen || d.stateSeq != o.seq {
 			continue
 		}
+		devChanged := false
 		newHealth := pluginapi.Unhealthy
 		if o.ready {
 			newHealth = pluginapi.Healthy
@@ -747,10 +773,18 @@ func (dp *PCIDevicePlugin) reconcileDeviceHealth() {
 		}
 		if d.health != newHealth {
 			d.health = newHealth
-			changed = true
+			devChanged = true
 		}
 		if o.liveGroup != "" && d.iommuGroup != o.liveGroup {
+			oldGroup := d.iommuGroup
 			d.iommuGroup = o.liveGroup
+			devChanged = true
+			if oldGroup != "" {
+				logrus.Warnf("Updated IOMMU group for PCI device %s: %s -> %s", o.addr, oldGroup, o.liveGroup)
+			}
+		}
+		if devChanged {
+			d.stateSeq++
 			changed = true
 		}
 	}
@@ -859,6 +893,13 @@ func (dp *PCIDevicePlugin) Allocate(
 		ContainerResponses: make([]*pluginapi.ContainerAllocateResponse, 0, len(r.ContainerRequests)),
 	}
 
+	type verifiedAlloc struct {
+		devID     string
+		gen       uint64
+		liveGroup string
+	}
+	allVerified := make([]verifiedAlloc, 0)
+
 	for _, request := range r.ContainerRequests {
 		containerResponse := &pluginapi.ContainerAllocateResponse{}
 		if len(request.DevicesIDs) == 0 {
@@ -896,10 +937,15 @@ func (dp *PCIDevicePlugin) Allocate(
 				changed := d.health != pluginapi.Unhealthy
 				d.health = pluginapi.Unhealthy
 				if liveGroup != "" && d.iommuGroup != liveGroup {
+					oldGroup := d.iommuGroup
 					d.iommuGroup = liveGroup
 					changed = true
+					if oldGroup != "" {
+						logrus.Warnf("Updated IOMMU group for PCI device %s: %s -> %s", devID, oldGroup, liveGroup)
+					}
 				}
 				if changed {
+					d.stateSeq++
 					dp.notifyUpdateLocked()
 				}
 				dp.lock.Unlock()
@@ -907,8 +953,12 @@ func (dp *PCIDevicePlugin) Allocate(
 			}
 			changed := false
 			if d.iommuGroup != liveGroup {
+				oldGroup := d.iommuGroup
 				d.iommuGroup = liveGroup
 				changed = true
+				if oldGroup != "" {
+					logrus.Warnf("Updated IOMMU group for PCI device %s: %s -> %s", devID, oldGroup, liveGroup)
+				}
 			}
 			if d.health != pluginapi.Healthy {
 				d.health = pluginapi.Healthy
@@ -916,10 +966,12 @@ func (dp *PCIDevicePlugin) Allocate(
 			}
 			d.driver = vfioDriverName
 			if changed {
+				d.stateSeq++
 				dp.notifyUpdateLocked()
 			}
 			dp.lock.Unlock()
 
+			allVerified = append(allVerified, verifiedAlloc{devID: devID, gen: gen, liveGroup: liveGroup})
 			seenDevices[devID] = struct{}{}
 			allocatedDevices = append(allocatedDevices, devID)
 			if len(deviceSpecs) == 0 {
@@ -945,6 +997,20 @@ func (dp *PCIDevicePlugin) Allocate(
 			resourceNameEnvVar: strings.Join(allocatedDevices, ","),
 		}
 		resp.ContainerResponses = append(resp.ContainerResponses, containerResponse)
+	}
+
+	// Final whole-allocation consistency check under dp.lock so a concurrent RemoveDevice/AddDevice
+	// on an earlier device during a multi-device probe rejects the entire Allocate request.
+	if len(allVerified) > 0 {
+		dp.lock.Lock()
+		for _, v := range allVerified {
+			d, ok := dp.devices[v.devID]
+			if !ok || !d.claimed || d.claimGen != v.gen {
+				dp.lock.Unlock()
+				return nil, fmt.Errorf("device %s claim changed before multi-device allocation completed in plugin %s", v.devID, dp.resourceName)
+			}
+		}
+		dp.lock.Unlock()
 	}
 
 	logrus.Debugf("Allocate response %v", resp)
@@ -1099,7 +1165,32 @@ func (dp *PCIDevicePlugin) register(epochCtx context.Context) error {
 	return err
 }
 
-func (dp *PCIDevicePlugin) cleanupStaleSocket() error {
+// prepareSocketPathForListen removes a dead stale socket file only after confirming no active
+// listener is serving on dp.socketPath, preventing unlinking a socket owned by a live peer.
+func (dp *PCIDevicePlugin) prepareSocketPathForListen() error {
+	fi, err := os.Stat(dp.socketPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	conn, dialErr := net.DialTimeout("unix", dp.socketPath, socketActiveDialTimeout)
+	if dialErr == nil {
+		_ = conn.Close()
+		logrus.Warnf("device plugin %s refusing to unlink active socket %s (in use by another listener)", dp.resourceName, dp.socketPath)
+		return fmt.Errorf("socket %s is actively served by another listener", dp.socketPath)
+	}
+	cur, statErr := os.Stat(dp.socketPath)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil
+		}
+		return statErr
+	}
+	if !os.SameFile(fi, cur) {
+		return fmt.Errorf("socket %s inode changed while checking stale status", dp.socketPath)
+	}
 	if err := os.Remove(dp.socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

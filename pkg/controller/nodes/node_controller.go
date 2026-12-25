@@ -180,14 +180,31 @@ func (h *handler) reconcileNodeDevices(name string, node *v1beta1.Node) (*v1beta
 }
 
 func (h *handler) completeInitialSync(failedAddrs map[string]bool) {
-	h.initialSyncOnce.Do(func() {
+	if h.syncGate != nil {
+		if !h.syncGate.TryBeginOrphanCleanup() {
+			return
+		}
+		finished := false
+		defer func() {
+			if !finished {
+				h.syncGate.FinishOrphanCleanupAndMarkReady()
+			}
+		}()
 		if h.orphanCleanupFn != nil {
 			if cleanup := h.orphanCleanupFn(); cleanup != nil {
 				cleanup(failedAddrs)
 			}
 		}
-		if h.syncGate != nil {
-			h.syncGate.MarkReady()
+		h.syncGate.FinishOrphanCleanupAndMarkReady()
+		finished = true
+		EnqueueLocalPCIDeviceClaims(h.pciDeviceClaimController, h.nodeName)
+		return
+	}
+	h.initialSyncOnce.Do(func() {
+		if h.orphanCleanupFn != nil {
+			if cleanup := h.orphanCleanupFn(); cleanup != nil {
+				cleanup(failedAddrs)
+			}
 		}
 		EnqueueLocalPCIDeviceClaims(h.pciDeviceClaimController, h.nodeName)
 	})

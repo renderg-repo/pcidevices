@@ -11,10 +11,11 @@ import (
 )
 
 const (
-	EnvPCIDBPath       = "PCIDB_PATH"
-	EnvCustomPCIIDs    = "CUSTOM_PCI_IDS_PATH"
-	DefaultPCIDBPath   = "/usr/share/hwdata/pci.ids"
-	maxScannerLineSize = 1024 * 1024
+	EnvPCIDBPath         = "PCIDB_PATH"
+	EnvCustomPCIIDs      = "CUSTOM_PCI_IDS_PATH"
+	DefaultPCIDBPath     = "/usr/share/hwdata/pci.ids"
+	maxScannerLineSize   = 1024 * 1024
+	maxRenderedLineBytes = 60 * 1024
 )
 
 // reservedAbsentIDs protects PCI IDs that orbit-operator expects to fall back to raw hex IDs.
@@ -47,12 +48,17 @@ func ApplyCustomOverrides() {
 		logrus.Infof("pciids: %s not set, using baseline %s", EnvCustomPCIIDs, basePath)
 		return
 	}
-	if _, err := os.Stat(customPath); err != nil {
+	fi, err := os.Stat(customPath)
+	if err != nil {
 		if os.IsNotExist(err) {
 			logrus.Infof("pciids: custom file %s does not exist, using baseline %s", customPath, basePath)
 			return
 		}
 		logrus.Errorf("pciids: failed to stat custom file %s, falling back to baseline %s: %v", customPath, basePath, err)
+		return
+	}
+	if fi.IsDir() {
+		logrus.Warnf("pciids: custom path %s is a directory, falling back to baseline %s", customPath, basePath)
 		return
 	}
 
@@ -135,7 +141,7 @@ func MergeAndVerify(basePath, customPath, tempDir string) (string, error) {
 		return "", fmt.Errorf("close merged pci.ids: %w", err)
 	}
 
-	if err := verifyMergedDB(tmpPath, baseVendors, baseDevices, custom.addedKeys); err != nil {
+	if err := verifyMergedDB(tmpPath, baseVendors, baseDevices, custom.addedKeys, firstClassLine < len(baseLines)); err != nil {
 		return "", fmt.Errorf("self-check merged pci.ids: %w", err)
 	}
 
@@ -226,6 +232,9 @@ func parseCustom(path string, baseVendors, baseDevices map[string]string) (*pars
 		return nil, err
 	}
 	defer f.Close()
+	if fi, statErr := f.Stat(); statErr == nil && fi.IsDir() {
+		return nil, fmt.Errorf("custom path %s is a directory", path)
+	}
 
 	res := &parsedCustom{
 		vendorNames:   make(map[string]string),
@@ -268,7 +277,12 @@ func parseCustom(path string, baseVendors, baseDevices map[string]string) (*pars
 				logrus.Warnf("pciids: custom line %d skipped malformed subdevice", lineNo)
 				continue
 			}
-			curDev.subdevices = append(curDev.subdevices, fmt.Sprintf("\t\t%s %s  %s", svid, sdid, name))
+			rendered := fmt.Sprintf("\t\t%s %s  %s", svid, sdid, name)
+			if len(rendered) > maxRenderedLineBytes {
+				logrus.Warnf("pciids: custom line %d skipped oversized subdevice line (%d bytes)", lineNo, len(rendered))
+				continue
+			}
+			curDev.subdevices = append(curDev.subdevices, rendered)
 			continue
 		}
 
@@ -281,6 +295,10 @@ func parseCustom(path string, baseVendors, baseDevices map[string]string) (*pars
 			did, name, ok := parseIDAndName(line[1:])
 			if !ok {
 				logrus.Warnf("pciids: custom line %d skipped malformed device", lineNo)
+				continue
+			}
+			if renderedLen := len(fmt.Sprintf("\t%s  %s", did, name)); renderedLen > maxRenderedLineBytes {
+				logrus.Warnf("pciids: custom line %d skipped oversized device line (%d bytes)", lineNo, renderedLen)
 				continue
 			}
 			key := curVendor + ":" + did
@@ -308,6 +326,11 @@ func parseCustom(path string, baseVendors, baseDevices map[string]string) (*pars
 		vid, name, ok := parseIDAndName(line)
 		if !ok {
 			logrus.Warnf("pciids: custom line %d skipped malformed vendor line", lineNo)
+			curVendor = ""
+			continue
+		}
+		if renderedLen := len(fmt.Sprintf("%s  %s", vid, name)); renderedLen > maxRenderedLineBytes {
+			logrus.Warnf("pciids: custom line %d skipped oversized vendor line (%d bytes)", lineNo, renderedLen)
 			curVendor = ""
 			continue
 		}
@@ -387,6 +410,7 @@ func buildMergedLines(
 func verifyMergedDB(
 	mergedPath string,
 	baseVendors, baseDevices, addedKeys map[string]string,
+	expectClasses bool,
 ) (retErr error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -397,6 +421,12 @@ func verifyMergedDB(
 	db, err := pcidb.New(pcidb.WithDirectPath(mergedPath))
 	if err != nil {
 		return err
+	}
+	if expectClasses && len(db.Classes) == 0 {
+		return fmt.Errorf("merged pci.ids truncated: missing PCI class blocks")
+	}
+	if len(db.Vendors) < len(baseVendors) {
+		return fmt.Errorf("merged pci.ids truncated: vendors %d < baseline %d", len(db.Vendors), len(baseVendors))
 	}
 
 	for key := range reservedAbsentIDs {

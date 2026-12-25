@@ -161,7 +161,7 @@ func startInitialSyncFallbackTimer(
 		case <-gate.ReadyCh():
 			return
 		case <-timer.C:
-			if gate.MarkReady() {
+			if gate.MarkReadyFallback() {
 				logrus.Errorf("initial PCIDevice sync timed out after %s on node %s; opening gate without orphan cleanup", timeout, nodeName)
 				nodes.EnqueueLocalPCIDeviceClaims(pdcCtl, nodeName)
 			}

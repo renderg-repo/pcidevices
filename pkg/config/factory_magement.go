@@ -2,7 +2,6 @@ package config
 
 import (
 	"sync"
-	"sync/atomic"
 
 	ctlnetwork "github.com/harvester/harvester-network-controller/pkg/generated/controllers/network.harvesterhci.io"
 	ctlcore "github.com/rancher/wrangler/pkg/generated/controllers/core"
@@ -13,31 +12,82 @@ import (
 	ctlkubevirt "github.com/harvester/pcidevices/pkg/generated/controllers/kubevirt.io"
 )
 
-// InitialSyncGate coordinates PCIDeviceClaim reconciliation behind the node's first PCIDevice sync.
+// InitialSyncGate serializes delayed startup orphan cleanup against the fallback timer and opens
+// PCIDeviceClaim reconciliation once initial sync (or bounded fallback) completes.
 type InitialSyncGate struct {
-	once  sync.Once
-	ready atomic.Bool
-	ch    chan struct{}
+	mu            sync.Mutex
+	cond          *sync.Cond
+	orphanRunning bool
+	orphanDone    bool
+	ready         bool
+	readyCh       chan struct{}
 }
 
 func NewInitialSyncGate() *InitialSyncGate {
-	return &InitialSyncGate{
-		ch: make(chan struct{}),
+	g := &InitialSyncGate{
+		readyCh: make(chan struct{}),
 	}
+	g.cond = sync.NewCond(&g.mu)
+	return g
 }
 
-// MarkReady opens the gate once and returns true only for the first caller that opens it.
-func (g *InitialSyncGate) MarkReady() bool {
+// TryBeginOrphanCleanup grants exclusive permission to run the one-shot startup orphan cleanup.
+// Returns false if fallback already opened the gate or orphan cleanup has already started/finished.
+func (g *InitialSyncGate) TryBeginOrphanCleanup() bool {
+	if g == nil {
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.ready || g.orphanDone || g.orphanRunning {
+		return false
+	}
+	g.orphanRunning = true
+	return true
+}
+
+// FinishOrphanCleanupAndMarkReady completes orphan cleanup, opens the gate, and wakes fallback waiters.
+func (g *InitialSyncGate) FinishOrphanCleanupAndMarkReady() bool {
 	if g == nil {
 		return false
 	}
-	marked := false
-	g.once.Do(func() {
-		g.ready.Store(true)
-		close(g.ch)
-		marked = true
-	})
-	return marked
+	g.mu.Lock()
+	g.orphanRunning = false
+	g.orphanDone = true
+	opened := !g.ready
+	if !g.ready {
+		g.ready = true
+		close(g.readyCh)
+	}
+	g.cond.Broadcast()
+	g.mu.Unlock()
+	return opened
+}
+
+// MarkReadyFallback opens the gate from the bounded startup fallback timer without running orphan cleanup.
+// If orphan cleanup is currently running, it waits for cleanup to finish instead of racing open.
+func (g *InitialSyncGate) MarkReadyFallback() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	for g.orphanRunning {
+		g.cond.Wait()
+	}
+	if g.ready {
+		g.mu.Unlock()
+		return false
+	}
+	g.ready = true
+	close(g.readyCh)
+	g.cond.Broadcast()
+	g.mu.Unlock()
+	return true
+}
+
+// MarkReady opens the gate safely using the same exclusion rules as MarkReadyFallback.
+func (g *InitialSyncGate) MarkReady() bool {
+	return g.MarkReadyFallback()
 }
 
 // IsReady reports whether the initial sync gate is open.
@@ -45,17 +95,20 @@ func (g *InitialSyncGate) IsReady() bool {
 	if g == nil {
 		return true
 	}
-	return g.ready.Load()
+	g.mu.Lock()
+	ready := g.ready
+	g.mu.Unlock()
+	return ready
 }
 
-// ReadyCh returns a channel that is closed once the gate opens.
+// ReadyCh returns a channel closed once the gate opens.
 func (g *InitialSyncGate) ReadyCh() <-chan struct{} {
 	if g == nil {
 		ch := make(chan struct{})
 		close(ch)
 		return ch
 	}
-	return g.ch
+	return g.readyCh
 }
 
 type FactoryManager struct {

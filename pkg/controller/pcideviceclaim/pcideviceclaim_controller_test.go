@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -160,6 +161,7 @@ func Test_permitHostDeviceInKubevirtWithNoDevices(t *testing.T) {
 
 func Test_permitHostDeviceInKubevirtWithoutExternalResourceDevices(t *testing.T) {
 	assert := require.New(t)
+	permittedHostDevices.PciHostDevices[0].ExternalResourceProvider = false
 	kubevirtCR.Spec.Configuration.PermittedHostDevices = permittedHostDevices
 	kvCopy := reconcileKubevirtCR(kubevirtCR, pd)
 	assert.False(reflect.DeepEqual(kvCopy.Spec.Configuration.PermittedHostDevices, kubevirtCR.Spec.Configuration.PermittedHostDevices), "expected to find changes in the kubevirt CR")
@@ -204,16 +206,28 @@ func (f *fakeClaimCache) List(_ labels.Selector) ([]*v1beta1.PCIDeviceClaim, err
 	return out, nil
 }
 
+type enqueueAfterCall struct {
+	name     string
+	duration time.Duration
+}
+
 type fakeClaimController struct {
 	v1beta1gen.PCIDeviceClaimController
 	client        fakeclients.PCIDeviceClaimsClient
 	cache         *fakeClaimCache
 	mu            sync.Mutex
 	statusUpdates []*v1beta1.PCIDeviceClaim
+	enqueueAfters []enqueueAfterCall
 }
 
 func (f *fakeClaimController) Cache() v1beta1gen.PCIDeviceClaimCache {
 	return f.cache
+}
+
+func (f *fakeClaimController) EnqueueAfter(name string, duration time.Duration) {
+	f.mu.Lock()
+	f.enqueueAfters = append(f.enqueueAfters, enqueueAfterCall{name: name, duration: duration})
+	f.mu.Unlock()
 }
 
 func (f *fakeClaimController) UpdateStatus(d *v1beta1.PCIDeviceClaim) (*v1beta1.PCIDeviceClaim, error) {
@@ -374,12 +388,14 @@ func TestReconcileGateUnconditionalStartNoMutateAndOnRemoveActiveClaims(t *testi
 		},
 	}
 
-	// 1. Remote claim is ignored immediately; local claim is deferred while gate is closed.
+	// 1. Remote claim is ignored immediately without EnqueueAfter; local claim triggers EnqueueAfter(2s) while gate is closed.
 	_, err := h.reconcilePCIDeviceClaims(remotePDC.Name, remotePDC)
 	require.NoError(t, err)
+	require.Empty(t, pdcCtl.enqueueAfters, "remote claim must NOT trigger EnqueueAfter")
 	_, err = h.reconcilePCIDeviceClaims(pdc1.Name, pdc1)
 	require.NoError(t, err)
 	require.Empty(t, h.devicePlugins, "must not create plugin before InitialSyncGate opens")
+	require.Equal(t, []enqueueAfterCall{{name: pdc1.Name, duration: 2 * time.Second}}, pdcCtl.enqueueAfters)
 
 	// 2. Open gate: /dev/vfio/114 is not ready yet -> plugin MUST STILL be stored & started unconditionally,
 	// reconcile returns error, input pdc1 is NOT mutated, and PassthroughEnabled is NOT persisted!
@@ -545,4 +561,106 @@ func TestOnDeviceChangeCacheFirstAndIOMMUDriftDetection(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, keys, 1)
 	require.Equal(t, pdc.Name, keys[0].Name)
+}
+
+func TestResourceNameChangeMigrationAndIdentityMismatchRejection(t *testing.T) {
+	const oldRes = "nvidia.com/2C02"
+	const newRes = "nvidia.com/GB203_GEFORCE_RTX_5080"
+	mh := &mockDeviceHandler{
+		groups:  map[string]string{"0000:04:00.0": "114"},
+		drivers: map[string]string{"0000:04:00.0": vfioPCIDriver},
+		vfioOK:  map[string]bool{"114": true},
+	}
+	deviceplugins.SetHandler(mh)
+	t.Cleanup(func() { deviceplugins.SetHandler(nil) })
+
+	pd := &v1beta1.PCIDevice{
+		ObjectMeta: v1.ObjectMeta{Name: "node1-000004000"},
+		Status: v1beta1.PCIDeviceStatus{
+			Address: "0000:04:00.0", NodeName: "node1", ResourceName: oldRes, IOMMUGroup: "114", KernelDriverInUse: vfioPCIDriver,
+		},
+	}
+	pdc := &v1beta1.PCIDeviceClaim{
+		ObjectMeta: v1.ObjectMeta{Name: "node1-000004000"},
+		Spec:       v1beta1.PCIDeviceClaimSpec{NodeName: "node1", Address: "0000:04:00.0"},
+	}
+
+	cs := fake.NewSimpleClientset(pd, pdc)
+	pdcCtl := &fakeClaimController{
+		client: fakeclients.PCIDeviceClaimsClient(cs.DevicesV1beta1().PCIDeviceClaims),
+		cache:  &fakeClaimCache{},
+	}
+	gate := config.NewInitialSyncGate()
+	gate.MarkReady()
+
+	bindCalls := 0
+	unbindCalls := 0
+	h := &Handler{
+		ctx:                  context.Background(),
+		pdcClient:            pdcCtl,
+		pdClient:             fakeclients.PCIDevicesClient(cs.DevicesV1beta1().PCIDevices),
+		nodeName:             "node1",
+		syncGate:             gate,
+		resourceLocks:        make(map[string]*sync.Mutex),
+		devicePlugins:        make(map[string]*deviceplugins.PCIDevicePlugin),
+		addrToResource:       make(map[string]string),
+		permitHostDeviceFn:   func(*v1beta1.PCIDevice) error { return nil },
+		attemptEnableFn:      func(*v1beta1.PCIDevice, *v1beta1.PCIDeviceClaim) error { bindCalls++; return nil },
+		disablePassthroughFn: func(*v1beta1.PCIDevice) error { unbindCalls++; return nil },
+		startPluginFn:        func(*deviceplugins.PCIDevicePlugin) error { return nil },
+	}
+
+	// 1. Register under oldRes.
+	_, err := h.reconcilePCIDeviceClaims(pdc.Name, pdc)
+	require.NoError(t, err)
+	require.Contains(t, h.devicePlugins, oldRes)
+	require.Equal(t, oldRes, h.addrToResource["0000:04:00.0"])
+
+	// 2. Rename PCIDevice.Status.ResourceName -> newRes: old plugin must be removed & stopped, device migrated to newRes.
+	pdRenamed := pd.DeepCopy()
+	pdRenamed.Status.ResourceName = newRes
+	_, err = cs.DevicesV1beta1().PCIDevices().Update(context.Background(), pdRenamed, v1.UpdateOptions{})
+	require.NoError(t, err)
+
+	_, err = h.reconcilePCIDeviceClaims(pdc.Name, pdc)
+	require.NoError(t, err)
+	require.NotContains(t, h.devicePlugins, oldRes, "old plugin must be stopped and removed when ActiveClaimCount hits 0")
+	require.Contains(t, h.devicePlugins, newRes)
+	require.Equal(t, newRes, h.addrToResource["0000:04:00.0"])
+	require.Equal(t, 1, h.devicePlugins[newRes].ActiveClaimCount())
+
+	// 3. Identity mismatches (Address mismatch or NodeName mismatch) rejected BEFORE bind/unbind or plugin mutation.
+	prevBind, prevUnbind := bindCalls, unbindCalls
+	badAddrClaim := pdc.DeepCopy()
+	badAddrClaim.OwnerReferences = []v1.OwnerReference{{Kind: "PCIDevice", Name: pd.Name}}
+	badAddrClaim.Spec.Address = "0000:99:00.0"
+	_, err = h.reconcilePCIDeviceClaims(badAddrClaim.Name, badAddrClaim)
+	require.Error(t, err)
+	require.Equal(t, prevBind, bindCalls, "mismatched address must fail before host bind")
+
+	now := v1.Now()
+	badAddrDel := badAddrClaim.DeepCopy()
+	badAddrDel.DeletionTimestamp = &now
+	_, err = h.OnRemove(badAddrDel.Name, badAddrDel)
+	require.Error(t, err)
+	require.Equal(t, prevUnbind, unbindCalls, "mismatched address must fail before host unbind")
+
+	pdWrongNode := pdRenamed.DeepCopy()
+	pdWrongNode.Name = "wrong-node-pd"
+	pdWrongNode.Status.NodeName = "node2"
+	_, err = cs.DevicesV1beta1().PCIDevices().Create(context.Background(), pdWrongNode, v1.CreateOptions{})
+	require.NoError(t, err)
+	badNodeClaim := pdc.DeepCopy()
+	badNodeClaim.OwnerReferences = []v1.OwnerReference{{Kind: "PCIDevice", Name: pdWrongNode.Name}}
+	_, err = h.reconcilePCIDeviceClaims(badNodeClaim.Name, badNodeClaim)
+	require.Error(t, err)
+	require.Equal(t, prevBind, bindCalls, "mismatched node must fail before host bind")
+
+	// 4. Normal OnRemove removes plugin and cleans addrToResource.
+	pdcDel := pdc.DeepCopy()
+	pdcDel.DeletionTimestamp = &now
+	_, err = h.OnRemove(pdcDel.Name, pdcDel)
+	require.NoError(t, err)
+	require.NotContains(t, h.devicePlugins, newRes)
+	require.NotContains(t, h.addrToResource, "0000:04:00.0")
 }

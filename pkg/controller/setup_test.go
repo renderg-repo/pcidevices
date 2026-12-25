@@ -49,10 +49,8 @@ func (s *stubClaimController) getEnqueued() []string {
 	return out
 }
 
-func TestInitialSyncFallbackTimerOpensGateWithoutOrphanCleanup(t *testing.T) {
+func TestInitialSyncFallbackTimerBlocksLateOrphanCleanup(t *testing.T) {
 	gate := config.NewInitialSyncGate()
-	orphanCalled := false
-	_ = orphanCalled
 
 	ctl := &stubClaimController{
 		cache: &stubClaimCache{
@@ -74,10 +72,38 @@ func TestInitialSyncFallbackTimerOpensGateWithoutOrphanCleanup(t *testing.T) {
 		t.Fatal("expected fallback timer to open InitialSyncGate")
 	}
 	require.True(t, gate.IsReady())
+	require.False(t, gate.TryBeginOrphanCleanup(), "late initial sync must NOT run orphan cleanup after fallback opened gate")
 
 	require.Eventually(t, func() bool {
 		return len(ctl.getEnqueued()) == 1
 	}, time.Second, 10*time.Millisecond)
 	require.Equal(t, []string{"node1-claim"}, ctl.getEnqueued())
-	require.False(t, orphanCalled)
+}
+
+func TestInitialSyncFallbackWaitsForInFlightOrphanCleanup(t *testing.T) {
+	gate := config.NewInitialSyncGate()
+	require.True(t, gate.TryBeginOrphanCleanup())
+	require.False(t, gate.TryBeginOrphanCleanup(), "duplicate orphan cleanup must be rejected")
+
+	fallbackDone := make(chan bool, 1)
+	go func() {
+		fallbackDone <- gate.MarkReadyFallback()
+	}()
+
+	// Fallback must block while orphan cleanup is actively running (never concurrently open gate).
+	select {
+	case <-fallbackDone:
+		t.Fatal("MarkReadyFallback must wait while orphan cleanup is running")
+	case <-time.After(40 * time.Millisecond):
+	}
+	require.False(t, gate.IsReady())
+
+	require.True(t, gate.FinishOrphanCleanupAndMarkReady())
+	require.True(t, gate.IsReady())
+	select {
+	case openedByFallback := <-fallbackDone:
+		require.False(t, openedByFallback, "fallback must observe gate already opened by orphan cleanup")
+	case <-time.After(time.Second):
+		t.Fatal("MarkReadyFallback did not unblock after FinishOrphanCleanupAndMarkReady")
+	}
 }

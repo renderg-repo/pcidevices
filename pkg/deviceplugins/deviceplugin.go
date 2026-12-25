@@ -47,7 +47,7 @@ func Create(
 	}
 	if ready {
 		health = pluginapi.Healthy
-		driver = "vfio-pci"
+		driver = vfioDriverName
 	}
 
 	dp.lock.Lock()
@@ -59,6 +59,7 @@ func Create(
 		health:     health,
 		claimed:    true,
 		claimGen:   1,
+		stateSeq:   1,
 	}
 	dp.lock.Unlock()
 
@@ -82,6 +83,7 @@ func (dp *PCIDevicePlugin) AddDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDevi
 			changed := d.health != pluginapi.Unhealthy || d.iommuGroup != ""
 			d.health = pluginapi.Unhealthy
 			d.iommuGroup = ""
+			d.stateSeq++
 			if changed {
 				dp.notifyUpdateLocked()
 			}
@@ -103,23 +105,27 @@ func (dp *PCIDevicePlugin) AddDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDevi
 	}
 	if ready {
 		health = pluginapi.Healthy
-		driver = "vfio-pci"
+		driver = vfioDriverName
 	}
 
 	dp.lock.Lock()
 	defer dp.lock.Unlock()
 
 	if d, exists := dp.devices[addr]; exists {
-		changed := !d.claimed || d.iommuGroup != liveGroup || d.health != health ||
+		oldGroup := d.iommuGroup
+		changed := !d.claimed || oldGroup != liveGroup || d.health != health ||
 			d.driver != driver || d.numaNode != numaNode
-		if !d.claimed {
-			d.claimed = true
-			d.claimGen++
-		}
+		// Unconditionally bump claimGen & stateSeq so in-flight slow probes cannot overwrite newer AddDevice state.
+		d.claimed = true
+		d.claimGen++
+		d.stateSeq++
 		d.iommuGroup = liveGroup
 		d.driver = driver
 		d.numaNode = numaNode
 		d.health = health
+		if oldGroup != "" && oldGroup != liveGroup {
+			logrus.Warnf("Updated IOMMU group for PCI device %s: %s -> %s", addr, oldGroup, liveGroup)
+		}
 		if changed {
 			dp.notifyUpdateLocked()
 		}
@@ -133,25 +139,21 @@ func (dp *PCIDevicePlugin) AddDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDevi
 			health:     health,
 			claimed:    true,
 			claimGen:   1,
+			stateSeq:   1,
 		}
 		dp.notifyUpdateLocked()
 	}
 	return ready, nil
 }
 
-// RemoveDevice unclaims a PCI device, bumps claimGen, marks it Unhealthy, and notifies subscribers.
+// RemoveDevice unclaims a PCI device, bumps claimGen and stateSeq, marks it Unhealthy, and notifies subscribers.
 func (dp *PCIDevicePlugin) RemoveDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDeviceClaim) error {
 	if dp == nil {
 		return nil
 	}
-	addr := ""
-	if pdc != nil && strings.TrimSpace(pdc.Spec.Address) != "" {
-		addr = strings.TrimSpace(pdc.Spec.Address)
-	} else if pd != nil && strings.TrimSpace(pd.Status.Address) != "" {
-		addr = strings.TrimSpace(pd.Status.Address)
-	}
-	if addr == "" {
-		return nil
+	addr, err := resolveClaimAddress(pd, pdc)
+	if err != nil {
+		return err
 	}
 
 	logrus.Infof("Removing %s (%s) from device plugin", dp.resourceName, addr)
@@ -160,6 +162,7 @@ func (dp *PCIDevicePlugin) RemoveDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCID
 		changed := d.claimed || d.health != pluginapi.Unhealthy
 		d.claimed = false
 		d.claimGen++
+		d.stateSeq++
 		d.health = pluginapi.Unhealthy
 		if changed {
 			dp.notifyUpdateLocked()
@@ -170,11 +173,22 @@ func (dp *PCIDevicePlugin) RemoveDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCID
 }
 
 func resolveClaimAddress(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDeviceClaim) (string, error) {
-	if pd != nil && strings.TrimSpace(pd.Status.Address) != "" {
-		return strings.TrimSpace(pd.Status.Address), nil
+	pdAddr := ""
+	if pd != nil {
+		pdAddr = strings.TrimSpace(pd.Status.Address)
 	}
-	if pdc != nil && strings.TrimSpace(pdc.Spec.Address) != "" {
-		return strings.TrimSpace(pdc.Spec.Address), nil
+	pdcAddr := ""
+	if pdc != nil {
+		pdcAddr = strings.TrimSpace(pdc.Spec.Address)
+	}
+	if pdAddr != "" && pdcAddr != "" && pdAddr != pdcAddr {
+		return "", fmt.Errorf("PCI address mismatch between device %q and claim %q", pdAddr, pdcAddr)
+	}
+	if pdAddr != "" {
+		return pdAddr, nil
+	}
+	if pdcAddr != "" {
+		return pdcAddr, nil
 	}
 	return "", fmt.Errorf("PCI device address is empty")
 }
