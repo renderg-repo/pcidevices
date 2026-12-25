@@ -201,15 +201,36 @@ func (h *Handler) OnRemove(_ string, pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCID
 		logrus.Errorf("Error getting claim's device: %s", err)
 		return pdc, err
 	}
+
+	addrLock := h.getAddrLock(canonicalAddr)
+	addrLock.Lock()
+	defer addrLock.Unlock()
+
+	// Re-verify PCIDevice identity under addrLock before touching host drivers so a concurrent
+	// PCIDevice recreation while waiting on addrLock cannot be mistakenly unbound.
+	latestPD, latestAddr, reErr := h.getValidatedPCIDeviceForClaim(pdc)
+	if reErr != nil {
+		if errors.Is(reErr, errStaleOwnerUID) {
+			logrus.Warnf("skipping host disablePassthrough for stale deleting claim %s after re-check under lock: %v", pdc.Name, reErr)
+			if cleanupErr := h.cleanupStaleClaimPluginLocked(pdc, latestPD, canonicalAddr); cleanupErr != nil {
+				return pdc, cleanupErr
+			}
+			return pdc, nil
+		}
+		logrus.Errorf("Error re-verifying claim's device under lock: %s", reErr)
+		return pdc, reErr
+	}
+	if latestAddr != canonicalAddr {
+		return pdc, fmt.Errorf("PCIDevice address for claim %s changed from %q to %q while waiting for lock", pdc.Name, canonicalAddr, latestAddr)
+	}
+	pd = latestPD
+
 	pdNorm := pd.DeepCopy()
 	pdNorm.Status.Address = canonicalAddr
 	pdcNorm := pdc.DeepCopy()
 	pdcNorm.Spec.Address = canonicalAddr
 
 	resourceName := pdNorm.Status.ResourceName
-	addrLock := h.getAddrLock(canonicalAddr)
-	addrLock.Lock()
-	defer addrLock.Unlock()
 	trackedRes, unlock := h.lockForAddressMigration(canonicalAddr, resourceName)
 	defer unlock()
 
@@ -663,7 +684,10 @@ func (h *Handler) cleanupStaleClaimPlugin(pdc *v1beta1.PCIDeviceClaim, pd *v1bet
 	addrLock := h.getAddrLock(addr)
 	addrLock.Lock()
 	defer addrLock.Unlock()
+	return h.cleanupStaleClaimPluginLocked(pdc, pd, addr)
+}
 
+func (h *Handler) cleanupStaleClaimPluginLocked(pdc *v1beta1.PCIDeviceClaim, pd *v1beta1.PCIDevice, addr string) error {
 	if h.pdcClient != nil {
 		claims, err := h.pdcClient.Cache().List(labels.Everything())
 		if err != nil {
@@ -800,10 +824,51 @@ func (h *Handler) UnbindOrphanedPCIDevices(ctx context.Context, failedAddrs map[
 
 	var pds []*v1beta1.PCIDevice
 	if h.pdClient != nil {
-		pdList, err := h.pdClient.List(metav1.ListOptions{LabelSelector: fmt.Sprintf("nodename=%s", h.nodeName)})
-		if err != nil {
-			logrus.Warnf("orphan cleanup skipped: failed listing PCIDevices on %s: %v", h.nodeName, err)
-			return
+		opts := metav1.ListOptions{LabelSelector: fmt.Sprintf("nodename=%s", h.nodeName)}
+		timeoutSec := int64(10)
+		if ctx != nil {
+			if deadline, ok := ctx.Deadline(); ok {
+				remSec := int64(time.Until(deadline).Seconds())
+				if remSec < 1 {
+					remSec = 1
+				} else if remSec > 10 {
+					remSec = 10
+				}
+				timeoutSec = remSec
+			}
+		}
+		opts.TimeoutSeconds = &timeoutSec
+
+		type listResult struct {
+			list *v1beta1.PCIDeviceList
+			err  error
+		}
+		listCh := make(chan listResult, 1)
+		go func() {
+			pdList, err := h.pdClient.List(opts)
+			listCh <- listResult{list: pdList, err: err}
+		}()
+
+		var pdList *v1beta1.PCIDeviceList
+		if ctx != nil {
+			select {
+			case <-ctx.Done():
+				logrus.Warnf("orphan cleanup aborted while listing PCIDevices on %s: %v", h.nodeName, ctx.Err())
+				return
+			case res := <-listCh:
+				if res.err != nil {
+					logrus.Warnf("orphan cleanup skipped: failed listing PCIDevices on %s: %v", h.nodeName, res.err)
+					return
+				}
+				pdList = res.list
+			}
+		} else {
+			res := <-listCh
+			if res.err != nil {
+				logrus.Warnf("orphan cleanup skipped: failed listing PCIDevices on %s: %v", h.nodeName, res.err)
+				return
+			}
+			pdList = res.list
 		}
 		pds = make([]*v1beta1.PCIDevice, len(pdList.Items))
 		for i := range pdList.Items {

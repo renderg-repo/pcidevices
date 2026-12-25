@@ -511,6 +511,62 @@ func TestUnbindOrphanedPCIDevicesSkipsFailedAndRechecksUnderLock(t *testing.T) {
 	h.pdcClient = &fakeClaimController{cache: cache2}
 	h.UnbindOrphanedPCIDevices(ctxMid, nil)
 	require.Empty(t, unbound, "ctx canceled before unbind under lock must prevent unbind")
+
+	// Codex R4-P2-2: Blocking pdClient.List honors ctx cancellation and sets bounded TimeoutSeconds [1..10].
+	blockCh := make(chan struct{})
+	t.Cleanup(func() { close(blockCh) })
+	var gotTimeoutSec atomic.Int64
+	listStarted := make(chan struct{}, 1)
+	blockingPDClient := &blockingListPDClient{
+		onList: func(opts v1.ListOptions) (*v1beta1.PCIDeviceList, error) {
+			if opts.TimeoutSeconds != nil {
+				gotTimeoutSec.Store(*opts.TimeoutSeconds)
+			}
+			select {
+			case listStarted <- struct{}{}:
+			default:
+			}
+			<-blockCh
+			return &v1beta1.PCIDeviceList{}, nil
+		},
+	}
+	hBlock := &Handler{
+		pdcClient:     &fakeClaimController{cache: &fakeClaimCache{}},
+		pdClient:      blockingPDClient,
+		nodeName:      "node1",
+		resourceLocks: make(map[string]*sync.Mutex),
+	}
+	ctxShort, cancelShort := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelShort()
+	unbindDone := make(chan struct{})
+	go func() {
+		defer close(unbindDone)
+		hBlock.UnbindOrphanedPCIDevices(ctxShort, nil)
+	}()
+	select {
+	case <-listStarted:
+	case <-time.After(time.Second):
+		t.Fatal("expected blocking List to start")
+	}
+	start := time.Now()
+	cancelShort()
+	select {
+	case <-unbindDone:
+	case <-time.After(time.Second):
+		t.Fatal("UnbindOrphanedPCIDevices must return promptly when ctx is canceled during List")
+	}
+	require.Less(t, time.Since(start), time.Second)
+	require.GreaterOrEqual(t, gotTimeoutSec.Load(), int64(1))
+	require.LessOrEqual(t, gotTimeoutSec.Load(), int64(10))
+}
+
+type blockingListPDClient struct {
+	v1beta1gen.PCIDeviceClient
+	onList func(opts v1.ListOptions) (*v1beta1.PCIDeviceList, error)
+}
+
+func (b *blockingListPDClient) List(opts v1.ListOptions) (*v1beta1.PCIDeviceList, error) {
+	return b.onList(opts)
 }
 
 func TestOnDeviceChangeCacheFirstAndIOMMUDriftDetection(t *testing.T) {
@@ -733,6 +789,37 @@ func TestResourceNameChangeMigrationAndIdentityMismatchRejection(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, unbindBeforeStale, unbindCalls.Load(), "stale deleting claim must NOT call disablePassthrough")
 	require.NotContains(t, h.devicePlugins, newRes, "residual plugin cleaned up when no other active claim holds address")
+	require.NotContains(t, h.addrToResource, "0000:04:00.0")
+
+	// (c) Codex R4-P2-1: PCIDevice recreated while OnRemove waits on addrLock -> re-verification under
+	// addrLock catches errStaleOwnerUID, skips disablePassthrough, cleans stale plugin, and returns nil.
+	_, err = h.reconcilePCIDeviceClaims(pdc.Name, pdc)
+	require.NoError(t, err)
+	require.Contains(t, h.devicePlugins, newRes)
+	contendedClaim := pdc.DeepCopy()
+	contendedClaim.DeletionTimestamp = &now
+	contendedClaim.OwnerReferences = []v1.OwnerReference{{Kind: "PCIDevice", Name: pdRecreated.Name, UID: pdRecreated.UID}}
+	pdcCtl.cache.setClaims(contendedClaim)
+
+	addrMu := h.getAddrLock("0000:04:00.0")
+	addrMu.Lock()
+	removeDone := make(chan error, 1)
+	go func() {
+		_, rErr := h.OnRemove(contendedClaim.Name, contendedClaim)
+		removeDone <- rErr
+	}()
+	// Wait briefly so OnRemove passes initial pre-lock check and blocks on addrLock, then recreate PCIDevice with a new UID.
+	time.Sleep(25 * time.Millisecond)
+	pdRecreatedAgain := pdRecreated.DeepCopy()
+	pdRecreatedAgain.UID = types.UID("recreated-during-lock-wait-uid")
+	_, err = cs.DevicesV1beta1().PCIDevices().Update(context.Background(), pdRecreatedAgain, v1.UpdateOptions{})
+	require.NoError(t, err)
+	unbindBeforeLockWait := unbindCalls.Load()
+	addrMu.Unlock()
+
+	require.NoError(t, <-removeDone, "OnRemove must return nil after detecting stale owner UID under addrLock")
+	require.Equal(t, unbindBeforeLockWait, unbindCalls.Load(), "OnRemove must NOT call disablePassthrough when PCIDevice was recreated while waiting for addrLock")
+	require.NotContains(t, h.devicePlugins, newRes)
 	require.NotContains(t, h.addrToResource, "0000:04:00.0")
 
 	// 5. Normal re-register + OnRemove removes plugin and cleans addrToResource.

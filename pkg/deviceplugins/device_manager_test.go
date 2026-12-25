@@ -964,6 +964,74 @@ func TestR1Regressions(t *testing.T) {
 	require.Equal(t, "/dev/vfio/114", dupResp.ContainerResponses[0].Devices[1].HostPath)
 	require.Equal(t, "/dev/vfio/114", dupResp.ContainerResponses[1].Devices[1].HostPath)
 
+	// (f) Codex R4-P1: Failed reconcileDeviceHealth overlapping a concurrent Allocate (which already
+	// bumped device A's stateSeq) MUST NOT discard the failure and MUST cause Allocate's final check to fail closed.
+	fhR4 := newFakeDeviceHandler()
+	fhR4.setDevice(hostRoot, "0000:04:00.0", "114", "vfio-pci", 0, true)
+	fhR4.setDevice(hostRoot, "0000:85:00.0", "18", "vfio-pci", 1, true)
+	dpR4 := newPCIDevicePluginWithHandler(context.Background(), []*PCIDevice{
+		{pciID: "0000:04:00.0", pciAddress: "0000:04:00.0", iommuGroup: "114", driver: "vfio-pci"},
+		{pciID: "0000:85:00.0", pciAddress: "0000:85:00.0", iommuGroup: "18", driver: "vfio-pci"},
+	}, resName, fhR4)
+	dpR4.deviceRoot = hostRoot
+	dpR4.devices["0000:85:00.0"].health = pluginapi.Healthy
+
+	// Start reconcileDeviceHealth first, pause it on device A right before its VFIO failure completes;
+	// meanwhile Allocate probes device A (bumping A's stateSeq) and pauses while probing device B.
+	// Release reconcileDeviceHealth -> it sees A failed (while A's stateSeq was bumped by Allocate!),
+	// MUST still mark A Unhealthy + bump stateSeq++, so Allocate's final check rejects the allocation!
+	healthPausedOnA := make(chan struct{})
+	releaseHealthOnA := make(chan struct{})
+	allocPausedOnB := make(chan struct{})
+	releaseAllocOnB := make(chan struct{})
+	var healthHookedOnA, allocHookedOnB int32
+
+	fhR4.mu.Lock()
+	fhR4.probeHook = func(addr string) {
+		if addr == "0000:04:00.0" && atomic.CompareAndSwapInt32(&healthHookedOnA, 0, 1) {
+			close(healthPausedOnA)
+			<-releaseHealthOnA
+			return
+		}
+		if addr == "0000:85:00.0" && atomic.CompareAndSwapInt32(&allocHookedOnB, 0, 1) {
+			close(allocPausedOnB)
+			<-releaseAllocOnB
+		}
+	}
+	fhR4.mu.Unlock()
+
+	r4HealthDone := make(chan struct{})
+	go func() {
+		defer close(r4HealthDone)
+		dpR4.reconcileDeviceHealth()
+	}()
+	<-healthPausedOnA
+
+	r4AllocErrCh := make(chan error, 1)
+	go func() {
+		_, aErr := dpR4.Allocate(context.Background(), &pluginapi.AllocateRequest{
+			ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIDs: []string{"0000:04:00.0", "0000:85:00.0"}}},
+		})
+		r4AllocErrCh <- aErr
+	}()
+	<-allocPausedOnB
+
+	// Now device A's VFIO char device vanishes before health probe finishes reading CharDeviceExists!
+	fhR4.setCharDevice(filepath.Join(hostRoot, vfioDevicePath, "114"), false)
+	close(releaseHealthOnA)
+	// Wait until reconcileDeviceHealth finishes writing back Unhealthy on device A.
+	require.Eventually(t, func() bool {
+		dpR4.lock.Lock()
+		defer dpR4.lock.Unlock()
+		return dpR4.devices["0000:04:00.0"].health == pluginapi.Unhealthy
+	}, 2*time.Second, 5*time.Millisecond, "failed health probe must NOT be dropped when concurrent Allocate bumped stateSeq")
+
+	close(releaseAllocOnB)
+	<-r4HealthDone
+	r4AllocErr := <-r4AllocErrCh
+	require.Error(t, r4AllocErr, "Allocate final check must reject allocation after concurrent failed health probe")
+	require.Contains(t, r4AllocErr.Error(), "multi-device allocation")
+
 	// 6. Codex R1-P1-2 + Dynamic /dev/vfio directory creation recovery.
 	dir2 := t.TempDir()
 	dynRoot := filepath.Join(dir2, "hostroot")

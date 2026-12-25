@@ -726,79 +726,85 @@ func (dp *PCIDevicePlugin) runHealthLoop(
 }
 
 func (dp *PCIDevicePlugin) reconcileDeviceHealth() {
-	type probeTarget struct {
-		addr string
-		gen  uint64
-		seq  uint64
-	}
 	dp.lock.Lock()
-	targets := make([]probeTarget, 0, len(dp.devices))
-	for _, d := range dp.devices {
+	addrs := make([]string, 0, len(dp.devices))
+	for addr, d := range dp.devices {
 		if d.claimed {
-			targets = append(targets, probeTarget{addr: d.pciAddress, gen: d.claimGen, seq: d.stateSeq})
+			addrs = append(addrs, addr)
 		}
 	}
 	dp.lock.Unlock()
+	sort.Strings(addrs)
 
-	type probeOutcome struct {
-		addr      string
-		gen       uint64
-		seq       uint64
-		liveGroup string
-		ready     bool
-	}
-	outcomes := make([]probeOutcome, 0, len(targets))
-	for _, t := range targets {
-		liveGroup, ready, _ := dp.probeLiveVFIO(t.addr)
-		outcomes = append(outcomes, probeOutcome{
-			addr:      t.addr,
-			gen:       t.gen,
-			seq:       t.seq,
-			liveGroup: liveGroup,
-			ready:     ready,
-		})
-	}
-
-	dp.lock.Lock()
-	changed := false
-	for _, o := range outcomes {
-		d, ok := dp.devices[o.addr]
-		if !ok || !d.claimed || d.claimGen != o.gen || d.stateSeq != o.seq {
+	for _, addr := range addrs {
+		dp.lock.Lock()
+		d, ok := dp.devices[addr]
+		if !ok || !d.claimed {
+			dp.lock.Unlock()
 			continue
 		}
-		devChanged := false
-		newHealth := pluginapi.Unhealthy
-		if o.ready {
-			newHealth = pluginapi.Healthy
-			d.driver = vfioDriverName
+		snapGen := d.claimGen
+		snapSeq := d.stateSeq
+		dp.lock.Unlock()
+
+		liveGroup, ready, _ := dp.probeLiveVFIO(addr)
+
+		dp.lock.Lock()
+		d, ok = dp.devices[addr]
+		if !ok || !d.claimed || d.claimGen != snapGen {
+			dp.lock.Unlock()
+			continue
 		}
-		if d.health != newHealth {
-			d.health = newHealth
+		if ready {
+			// Require exact stateSeq match for Healthy writeback so a slow success probe
+			// cannot overwrite a newer failure observation.
+			if d.stateSeq != snapSeq {
+				dp.lock.Unlock()
+				continue
+			}
+			devChanged := false
+			if d.health != pluginapi.Healthy {
+				d.health = pluginapi.Healthy
+				devChanged = true
+			}
+			d.driver = vfioDriverName
+			if liveGroup != "" && d.iommuGroup != liveGroup {
+				oldGroup := d.iommuGroup
+				d.iommuGroup = liveGroup
+				devChanged = true
+				if oldGroup != "" {
+					logrus.Warnf("Updated IOMMU group for PCI device %s: %s -> %s", addr, oldGroup, liveGroup)
+				}
+			}
+			if devChanged {
+				d.stateSeq++
+				dp.notifyUpdateLocked()
+			}
+			dp.lock.Unlock()
+			continue
+		}
+
+		// Failed probe (!ready): never discard a failure solely because a concurrent Allocate
+		// advanced stateSeq; mark Unhealthy and bump stateSeq++ so Allocate fails closed.
+		devChanged := false
+		if d.health != pluginapi.Unhealthy {
+			d.health = pluginapi.Unhealthy
 			devChanged = true
 		}
-		if o.liveGroup != "" && d.iommuGroup != o.liveGroup {
+		if liveGroup != "" && d.iommuGroup != liveGroup {
 			oldGroup := d.iommuGroup
-			d.iommuGroup = o.liveGroup
+			d.iommuGroup = liveGroup
 			devChanged = true
 			if oldGroup != "" {
-				logrus.Warnf("Updated IOMMU group for PCI device %s: %s -> %s", o.addr, oldGroup, o.liveGroup)
+				logrus.Warnf("Updated IOMMU group for PCI device %s: %s -> %s", addr, oldGroup, liveGroup)
 			}
 		}
-		if !o.ready {
-			// Always advance stateSeq on a failed probe (even if already Unhealthy) so an older
-			// in-flight Allocate probe that saw Healthy earlier cannot overwrite this newer failure.
-			d.stateSeq++
-		} else if devChanged {
-			d.stateSeq++
-		}
+		d.stateSeq++
 		if devChanged {
-			changed = true
+			dp.notifyUpdateLocked()
 		}
+		dp.lock.Unlock()
 	}
-	if changed {
-		dp.notifyUpdateLocked()
-	}
-	dp.lock.Unlock()
 }
 
 func (s *epochDevicePluginServer) closeAdmission() {
