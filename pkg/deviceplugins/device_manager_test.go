@@ -69,17 +69,17 @@ func (f *fakeDeviceHandler) setCharDevice(path string, exists bool) {
 
 func (f *fakeDeviceHandler) GetDeviceIOMMUGroup(_ string, pciAddress string) (string, error) {
 	f.mu.RLock()
+	grp := f.groups[pciAddress]
+	err := f.groupErr[pciAddress]
 	hook := f.probeHook
 	f.mu.RUnlock()
 	if hook != nil {
 		hook(pciAddress)
 	}
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	if err := f.groupErr[pciAddress]; err != nil {
+	if err != nil {
 		return "", err
 	}
-	return f.groups[pciAddress], nil
+	return grp, nil
 }
 
 func (f *fakeDeviceHandler) GetDeviceDriver(_ string, pciAddress string) (string, error) {
@@ -344,7 +344,7 @@ func TestAllocateLiveProbeSelfHealDedupAndContract(t *testing.T) {
 		},
 	})
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "claim changed")
+	require.Contains(t, err.Error(), "state changed during allocation")
 }
 
 func TestGetPreferredAllocationValidationAndIOMMUClustering(t *testing.T) {
@@ -717,7 +717,8 @@ func TestR1Regressions(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "multi-device allocation")
 
-	// 3. AGY R1-P1-3 + Codex R1-P2-1: Slow reconcileDeviceHealth must NOT overwrite fresher AddDevice state.
+	// 3. AGY R1-P1-3 + Codex R1-P2-1 + R2-P2-3: Slow reconcileDeviceHealth captures stale ("118", Unhealthy) BEFORE
+	// blocking, and after release MUST NOT overwrite fresher AddDevice state ("114", Healthy).
 	fhSlow := newFakeDeviceHandler()
 	fhSlow.setDevice(hostRoot, "0000:04:00.0", "118", "vfio-pci", 0, false)
 	dpSlow := newPCIDevicePluginWithHandler(context.Background(), []*PCIDevice{
@@ -744,8 +745,9 @@ func TestR1Regressions(t *testing.T) {
 	}()
 	<-inSlowProbe
 
-	// Fresher AddDevice updates device to live group 114 + Healthy while slow reconcileDeviceHealth is mid-probe.
+	// Fresher AddDevice updates device to live group 114 + Healthy while /dev/vfio/118 remains false (so slow probe truly yields ("118", false)).
 	fhSlow.setDevice(hostRoot, "0000:04:00.0", "114", "vfio-pci", 0, true)
+	fhSlow.setCharDevice(filepath.Join(hostRoot, vfioDevicePath, "118"), false)
 	ready, addErr := dpSlow.AddDevice(
 		&v1beta1.PCIDevice{Status: v1beta1.PCIDeviceStatus{Address: "0000:04:00.0", ResourceName: resName, KernelDriverInUse: "vfio-pci"}},
 		&v1beta1.PCIDeviceClaim{Spec: v1beta1.PCIDeviceClaimSpec{Address: "0000:04:00.0"}},
@@ -761,7 +763,7 @@ func TestR1Regressions(t *testing.T) {
 	require.Equal(t, "114", grp, "slow reconcileDeviceHealth must NOT overwrite newer AddDevice group")
 	require.Equal(t, 1, dpSlow.GetCount(), "slow reconcileDeviceHealth must NOT overwrite newer Healthy state")
 
-	// 4. Codex R1-P1-1: Refuse to unlink active listener socket; clean up dead stale socket.
+	// 4. Codex R1-P1-1 + R2-P1-1: Refuse to unlink active listener, regular file, symlink, or EACCES socket; unlink only dead ECONNREFUSED socket.
 	dir := t.TempDir()
 	activeSock := filepath.Join(dir, "active.sock")
 	activeLis, err := net.Listen("unix", activeSock)
@@ -787,7 +789,39 @@ func TestR1Regressions(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, os.SameFile(activeInfo, curInfo), "active listener socket must stay untouched")
 
-	// Dead stale socket file (listener closed) IS cleaned up cleanly.
+	// Regular file and symlink must NEVER be unlinked.
+	regFile := filepath.Join(dir, "regular.sock")
+	require.NoError(t, os.WriteFile(regFile, []byte("keep"), 0644))
+	dpActive.socketPath = regFile
+	require.Error(t, dpActive.prepareSocketPathForListen())
+	_, err = os.Lstat(regFile)
+	require.NoError(t, err, "regular file must not be unlinked")
+
+	symPath := filepath.Join(dir, "symlink.sock")
+	require.NoError(t, os.Symlink(activeSock, symPath))
+	dpActive.socketPath = symPath
+	require.Error(t, dpActive.prepareSocketPathForListen())
+	_, err = os.Lstat(symPath)
+	require.NoError(t, err, "symlink must not be unlinked")
+
+	// Inconclusive dial error (EACCES when non-root) must NOT unlink socket.
+	if os.Geteuid() != 0 {
+		noPermSock := filepath.Join(dir, "noperm.sock")
+		npLis, npErr := net.Listen("unix", noPermSock)
+		require.NoError(t, npErr)
+		if ul, ok := npLis.(*net.UnixListener); ok {
+			ul.SetUnlinkOnClose(false)
+		}
+		require.NoError(t, npLis.Close())
+		require.NoError(t, os.Chmod(noPermSock, 0000))
+		t.Cleanup(func() { _ = os.Chmod(noPermSock, 0600) })
+		dpActive.socketPath = noPermSock
+		require.Error(t, dpActive.prepareSocketPathForListen(), "EACCES dial error must refuse unlink")
+		_, err = os.Lstat(noPermSock)
+		require.NoError(t, err, "EACCES socket must not be unlinked")
+	}
+
+	// Dead stale socket file (listener closed -> ECONNREFUSED) IS cleaned up cleanly.
 	staleSock := filepath.Join(dir, "stale.sock")
 	staleLis, err := net.Listen("unix", staleSock)
 	require.NoError(t, err)
@@ -800,7 +834,71 @@ func TestR1Regressions(t *testing.T) {
 	_, statErr := os.Stat(staleSock)
 	require.True(t, errors.Is(statErr, os.ErrNotExist), "dead stale socket must be cleaned up")
 
-	// 5. Codex R1-P1-2 + Dynamic /dev/vfio directory creation recovery.
+	// 5. Codex R2-P1-2 + R2-P1-3: Allocate rejects concurrent stateSeq/health mutation (single & multi-device)
+	// and AddDevice with missing liveGroup bumps claimGen to invalidate in-flight Allocate.
+	fhSeq := newFakeDeviceHandler()
+	fhSeq.setDevice(hostRoot, "0000:04:00.0", "114", "vfio-pci", 0, true)
+	fhSeq.setDevice(hostRoot, "0000:85:00.0", "18", "vfio-pci", 1, true)
+	dpSeq := newPCIDevicePluginWithHandler(context.Background(), []*PCIDevice{
+		{pciID: "0000:04:00.0", pciAddress: "0000:04:00.0", iommuGroup: "114", driver: "vfio-pci"},
+		{pciID: "0000:85:00.0", pciAddress: "0000:85:00.0", iommuGroup: "18", driver: "vfio-pci"},
+	}, resName, fhSeq)
+	dpSeq.deviceRoot = hostRoot
+
+	// (a) Single-device Allocate fails if stateSeq changes mid-probe (without changing claimGen).
+	var seqHooked int32
+	fhSeq.mu.Lock()
+	fhSeq.probeHook = func(addr string) {
+		if addr == "0000:04:00.0" && atomic.CompareAndSwapInt32(&seqHooked, 0, 1) {
+			dpSeq.lock.Lock()
+			dpSeq.devices[addr].health = pluginapi.Unhealthy
+			dpSeq.devices[addr].stateSeq++
+			dpSeq.lock.Unlock()
+		}
+	}
+	fhSeq.mu.Unlock()
+	_, err = dpSeq.Allocate(context.Background(), &pluginapi.AllocateRequest{
+		ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIDs: []string{"0000:04:00.0"}}},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "state changed during allocation")
+
+	// (b) Multi-device Allocate fails if earlier device flips Unhealthy (stateSeq bump) while probing second device.
+	var multiSeqHooked int32
+	fhSeq.mu.Lock()
+	fhSeq.probeHook = func(addr string) {
+		if addr == "0000:85:00.0" && atomic.CompareAndSwapInt32(&multiSeqHooked, 0, 1) {
+			dpSeq.lock.Lock()
+			dpSeq.devices["0000:04:00.0"].health = pluginapi.Unhealthy
+			dpSeq.devices["0000:04:00.0"].stateSeq++
+			dpSeq.lock.Unlock()
+		}
+	}
+	fhSeq.mu.Unlock()
+	_, err = dpSeq.Allocate(context.Background(), &pluginapi.AllocateRequest{
+		ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIDs: []string{"0000:04:00.0", "0000:85:00.0"}}},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "multi-device allocation")
+
+	// (c) AddDevice with liveGroup == "" bumps claimGen immediately invalidating in-flight Allocate.
+	dpSeq.lock.Lock()
+	genBefore := dpSeq.devices["0000:04:00.0"].claimGen
+	dpSeq.lock.Unlock()
+	fhSeq.mu.Lock()
+	fhSeq.probeHook = nil
+	fhSeq.mu.Unlock()
+	fhSeq.setDevice(hostRoot, "0000:04:00.0", "", "vfio-pci", 0, false)
+	_, addMissingErr := dpSeq.AddDevice(
+		&v1beta1.PCIDevice{Status: v1beta1.PCIDeviceStatus{Address: "0000:04:00.0", ResourceName: resName}},
+		&v1beta1.PCIDeviceClaim{Spec: v1beta1.PCIDeviceClaimSpec{Address: "0000:04:00.0"}},
+	)
+	require.Error(t, addMissingErr)
+	dpSeq.lock.Lock()
+	require.Greater(t, dpSeq.devices["0000:04:00.0"].claimGen, genBefore, "AddDevice with empty liveGroup must bump claimGen")
+	dpSeq.lock.Unlock()
+
+	// 6. Codex R1-P1-2 + Dynamic /dev/vfio directory creation recovery.
 	dir2 := t.TempDir()
 	dynRoot := filepath.Join(dir2, "hostroot")
 	kubeletSock, regSrv := startFakeKubelet(t, dir2, 0)

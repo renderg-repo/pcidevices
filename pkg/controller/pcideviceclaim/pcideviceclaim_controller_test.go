@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -483,8 +484,29 @@ func TestUnbindOrphanedPCIDevicesSkipsFailedAndRechecksUnderLock(t *testing.T) {
 		},
 	}
 
-	h.UnbindOrphanedPCIDevices(map[string]bool{"0000:01:00.0": true})
+	h.UnbindOrphanedPCIDevices(context.Background(), map[string]bool{"0000:01:00.0": true})
 	require.Equal(t, []string{"0000:03:00.0:vfio-pci"}, unbound)
+
+	// Codex R2-P1-5: Canceled context prevents any unbind from executing (both pre-loop and in-lock).
+	unbound = nil
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	h.UnbindOrphanedPCIDevices(canceledCtx, nil)
+	require.Empty(t, unbound, "canceled ctx must abort orphan unbinding immediately")
+
+	// Cancel ctx right during cache re-check under addrLock -> resLock -> must abort before unbind!
+	ctxMid, cancelMid := context.WithCancel(context.Background())
+	cache2 := &fakeClaimCache{}
+	recheckCalls := 0
+	cache2.onList = func() {
+		recheckCalls++
+		if recheckCalls == 2 {
+			cancelMid()
+		}
+	}
+	h.pdcClient = &fakeClaimController{cache: cache2}
+	h.UnbindOrphanedPCIDevices(ctxMid, nil)
+	require.Empty(t, unbound, "ctx canceled before unbind under lock must prevent unbind")
 }
 
 func TestOnDeviceChangeCacheFirstAndIOMMUDriftDetection(t *testing.T) {
@@ -593,8 +615,8 @@ func TestResourceNameChangeMigrationAndIdentityMismatchRejection(t *testing.T) {
 	gate := config.NewInitialSyncGate()
 	gate.MarkReady()
 
-	bindCalls := 0
-	unbindCalls := 0
+	var bindCalls atomic.Int64
+	var unbindCalls atomic.Int64
 	h := &Handler{
 		ctx:                  context.Background(),
 		pdcClient:            pdcCtl,
@@ -605,8 +627,8 @@ func TestResourceNameChangeMigrationAndIdentityMismatchRejection(t *testing.T) {
 		devicePlugins:        make(map[string]*deviceplugins.PCIDevicePlugin),
 		addrToResource:       make(map[string]string),
 		permitHostDeviceFn:   func(*v1beta1.PCIDevice) error { return nil },
-		attemptEnableFn:      func(*v1beta1.PCIDevice, *v1beta1.PCIDeviceClaim) error { bindCalls++; return nil },
-		disablePassthroughFn: func(*v1beta1.PCIDevice) error { unbindCalls++; return nil },
+		attemptEnableFn:      func(*v1beta1.PCIDevice, *v1beta1.PCIDeviceClaim) error { bindCalls.Add(1); return nil },
+		disablePassthroughFn: func(*v1beta1.PCIDevice) error { unbindCalls.Add(1); return nil },
 		startPluginFn:        func(*deviceplugins.PCIDevicePlugin) error { return nil },
 	}
 
@@ -629,21 +651,21 @@ func TestResourceNameChangeMigrationAndIdentityMismatchRejection(t *testing.T) {
 	require.Equal(t, newRes, h.addrToResource["0000:04:00.0"])
 	require.Equal(t, 1, h.devicePlugins[newRes].ActiveClaimCount())
 
-	// 3. Identity mismatches (Address mismatch or NodeName mismatch) rejected BEFORE bind/unbind or plugin mutation.
-	prevBind, prevUnbind := bindCalls, unbindCalls
+	// 3. Identity mismatches (Address, NodeName, empty Status, or OwnerReference UID conflict) rejected BEFORE bind/unbind.
+	prevBind, prevUnbind := bindCalls.Load(), unbindCalls.Load()
 	badAddrClaim := pdc.DeepCopy()
 	badAddrClaim.OwnerReferences = []v1.OwnerReference{{Kind: "PCIDevice", Name: pd.Name}}
 	badAddrClaim.Spec.Address = "0000:99:00.0"
 	_, err = h.reconcilePCIDeviceClaims(badAddrClaim.Name, badAddrClaim)
 	require.Error(t, err)
-	require.Equal(t, prevBind, bindCalls, "mismatched address must fail before host bind")
+	require.Equal(t, prevBind, bindCalls.Load(), "mismatched address must fail before host bind")
 
 	now := v1.Now()
 	badAddrDel := badAddrClaim.DeepCopy()
 	badAddrDel.DeletionTimestamp = &now
 	_, err = h.OnRemove(badAddrDel.Name, badAddrDel)
 	require.Error(t, err)
-	require.Equal(t, prevUnbind, unbindCalls, "mismatched address must fail before host unbind")
+	require.Equal(t, prevUnbind, unbindCalls.Load(), "mismatched address must fail before host unbind")
 
 	pdWrongNode := pdRenamed.DeepCopy()
 	pdWrongNode.Name = "wrong-node-pd"
@@ -654,7 +676,24 @@ func TestResourceNameChangeMigrationAndIdentityMismatchRejection(t *testing.T) {
 	badNodeClaim.OwnerReferences = []v1.OwnerReference{{Kind: "PCIDevice", Name: pdWrongNode.Name}}
 	_, err = h.reconcilePCIDeviceClaims(badNodeClaim.Name, badNodeClaim)
 	require.Error(t, err)
-	require.Equal(t, prevBind, bindCalls, "mismatched node must fail before host bind")
+	require.Equal(t, prevBind, bindCalls.Load(), "mismatched node must fail before host bind")
+
+	// Empty pd.Status.NodeName or pd.Status.Address rejected fail closed (Codex R2-P2-2).
+	pdEmptyStatus := &v1beta1.PCIDevice{ObjectMeta: v1.ObjectMeta{Name: "empty-status-pd"}}
+	_, err = cs.DevicesV1beta1().PCIDevices().Create(context.Background(), pdEmptyStatus, v1.CreateOptions{})
+	require.NoError(t, err)
+	emptyStatusClaim := pdc.DeepCopy()
+	emptyStatusClaim.OwnerReferences = []v1.OwnerReference{{Kind: "PCIDevice", Name: pdEmptyStatus.Name}}
+	_, err = h.reconcilePCIDeviceClaims(emptyStatusClaim.Name, emptyStatusClaim)
+	require.Error(t, err)
+	require.Equal(t, prevBind, bindCalls.Load(), "empty PCIDevice status must fail closed")
+
+	// OwnerReference UID mismatch rejected fail closed (Codex R2-P2-2).
+	badUIDClaim := pdc.DeepCopy()
+	badUIDClaim.OwnerReferences = []v1.OwnerReference{{Kind: "PCIDevice", Name: pdRenamed.Name, UID: types.UID("stale-uid")}}
+	_, err = h.reconcilePCIDeviceClaims(badUIDClaim.Name, badUIDClaim)
+	require.Error(t, err)
+	require.Equal(t, prevBind, bindCalls.Load(), "mismatched OwnerReference UID must fail closed")
 
 	// 4. Normal OnRemove removes plugin and cleans addrToResource.
 	pdcDel := pdc.DeepCopy()
@@ -663,4 +702,21 @@ func TestResourceNameChangeMigrationAndIdentityMismatchRejection(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, h.devicePlugins, newRes)
 	require.NotContains(t, h.addrToResource, "0000:04:00.0")
+
+	// 5. Codex R2-P2-1: Concurrent reconcile + OnRemove on same address serializes cleanly under addrLock -> resLocks.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			_, _ = h.reconcilePCIDeviceClaims(pdc.Name, pdc)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			_, _ = h.OnRemove(pdcDel.Name, pdcDel)
+		}
+	}()
+	wg.Wait()
 }

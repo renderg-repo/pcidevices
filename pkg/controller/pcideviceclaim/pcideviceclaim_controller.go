@@ -43,10 +43,12 @@ type Handler struct {
 	ctx                  context.Context
 	pdcClient            v1beta1gen.PCIDeviceClaimController
 	pdClient             v1beta1gen.PCIDeviceClient
+	pdCache              v1beta1gen.PCIDeviceCache
 	virtClient           kubecli.KubevirtClient
 	nodeName             string
 	syncGate             *config.InitialSyncGate
 	lock                 sync.Mutex
+	addrLocks            map[string]*sync.Mutex
 	resourceLocks        map[string]*sync.Mutex
 	devicePlugins        map[string]*deviceplugins.PCIDevicePlugin
 	addrToResource       map[string]string
@@ -55,6 +57,20 @@ type Handler struct {
 	disablePassthroughFn func(pd *v1beta1.PCIDevice) error
 	unbindDriverFn       func(addr, driver string) error
 	startPluginFn        func(dp *deviceplugins.PCIDevicePlugin) error
+}
+
+func (h *Handler) getAddrLock(addr string) *sync.Mutex {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+	if h.addrLocks == nil {
+		h.addrLocks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := h.addrLocks[addr]
+	if !ok {
+		mu = &sync.Mutex{}
+		h.addrLocks[addr] = mu
+	}
+	return mu
 }
 
 func (h *Handler) getResourceLock(resourceName string) *sync.Mutex {
@@ -129,9 +145,11 @@ func Register(ctx context.Context, management *config.FactoryManager) error {
 		ctx:            ctx,
 		pdcClient:      pdcClient,
 		pdClient:       pdClient,
+		pdCache:        pdClient.Cache(),
 		nodeName:       nodeName,
 		virtClient:     virtClient,
 		syncGate:       management.InitialSyncGate,
+		addrLocks:      make(map[string]*sync.Mutex),
 		resourceLocks:  make(map[string]*sync.Mutex),
 		devicePlugins:  make(map[string]*deviceplugins.PCIDevicePlugin),
 		addrToResource: make(map[string]string),
@@ -172,6 +190,9 @@ func (h *Handler) OnRemove(_ string, pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCID
 	pdcNorm.Spec.Address = canonicalAddr
 
 	resourceName := pdNorm.Status.ResourceName
+	addrLock := h.getAddrLock(canonicalAddr)
+	addrLock.Lock()
+	defer addrLock.Unlock()
 	trackedRes, unlock := h.lockForAddressMigration(canonicalAddr, resourceName)
 	defer unlock()
 
@@ -410,6 +431,9 @@ func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim
 	pdcCopy.Spec.Address = canonicalAddr
 
 	resourceName := pdNorm.Status.ResourceName
+	addrLock := h.getAddrLock(canonicalAddr)
+	addrLock.Lock()
+	defer addrLock.Unlock()
 	oldResource, unlock := h.lockForAddressMigration(canonicalAddr, resourceName)
 	defer unlock()
 
@@ -576,22 +600,23 @@ func validateClaimDeviceBinding(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDeviceCla
 	if pd == nil || pdc == nil {
 		return "", errors.New("PCIDevice or PCIDeviceClaim is nil")
 	}
-	if pd.Status.NodeName != "" && pdc.Spec.NodeName != "" && pd.Status.NodeName != pdc.Spec.NodeName {
+	if pd.Status.NodeName == "" || pdc.Spec.NodeName == "" || pd.Status.NodeName != pdc.Spec.NodeName {
 		return "", fmt.Errorf("PCIDevice %s node %q does not match claim %s node %q", pd.Name, pd.Status.NodeName, pdc.Name, pdc.Spec.NodeName)
 	}
 	pdAddr := strings.TrimSpace(pd.Status.Address)
 	pdcAddr := strings.TrimSpace(pdc.Spec.Address)
-	if pdAddr != "" && pdcAddr != "" && pdAddr != pdcAddr {
+	if pdAddr == "" || pdcAddr == "" || pdAddr != pdcAddr {
 		return "", fmt.Errorf("PCIDevice %s address %q does not match claim %s address %q", pd.Name, pdAddr, pdc.Name, pdcAddr)
 	}
-	addr := pdAddr
-	if addr == "" {
-		addr = pdcAddr
+	for _, owner := range pdc.OwnerReferences {
+		if owner.Kind != "" && owner.Kind != "PCIDevice" {
+			continue
+		}
+		if owner.Name == pd.Name && owner.UID != "" && pd.UID != owner.UID {
+			return "", fmt.Errorf("PCIDevice %s UID %q does not match claim %s ownerReference UID %q", pd.Name, pd.UID, pdc.Name, owner.UID)
+		}
 	}
-	if addr == "" {
-		return "", fmt.Errorf("canonical PCI address is empty for claim %s", pdc.Name)
-	}
-	return addr, nil
+	return pdAddr, nil
 }
 
 func (h *Handler) getValidatedPCIDeviceForClaim(pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCIDevice, string, error) {
@@ -670,14 +695,34 @@ func (h *Handler) attemptToEnablePassthrough(pd *v1beta1.PCIDevice, pdc *v1beta1
 	return nil
 }
 
-// UnbindOrphanedPCIDevices runs after the first PCIDevice sync, skipping devices that failed sync,
-// and re-checking claim cache ownership under each resource's lock before unbinding from vfio-pci.
-func (h *Handler) UnbindOrphanedPCIDevices(failedAddrs map[string]bool) {
-	pds, err := h.pdClient.List(metav1.ListOptions{})
-	if err != nil {
-		logrus.Warnf("orphan cleanup skipped: failed listing PCIDevices on %s: %v", h.nodeName, err)
+// UnbindOrphanedPCIDevices runs after the first PCIDevice sync under a bounded cancellable ctx,
+// reads informer caches preferentially, skips devices that failed sync, and re-checks both ctx
+// cancellation and claim ownership under addrLock -> resLock before unbinding from vfio-pci.
+func (h *Handler) UnbindOrphanedPCIDevices(ctx context.Context, failedAddrs map[string]bool) {
+	if ctx != nil && ctx.Err() != nil {
 		return
 	}
+
+	var pds []*v1beta1.PCIDevice
+	if h.pdCache != nil {
+		cachedPDs, err := h.pdCache.List(labels.Everything())
+		if err != nil {
+			logrus.Warnf("orphan cleanup skipped: failed listing cached PCIDevices on %s: %v", h.nodeName, err)
+			return
+		}
+		pds = cachedPDs
+	} else {
+		pdList, err := h.pdClient.List(metav1.ListOptions{})
+		if err != nil {
+			logrus.Warnf("orphan cleanup skipped: failed listing PCIDevices on %s: %v", h.nodeName, err)
+			return
+		}
+		pds = make([]*v1beta1.PCIDevice, len(pdList.Items))
+		for i := range pdList.Items {
+			pds[i] = &pdList.Items[i]
+		}
+	}
+
 	pdcs, err := h.pdcClient.Cache().List(labels.Everything())
 	if err != nil {
 		logrus.Warnf("orphan cleanup skipped: failed listing cached PCIDeviceClaims on %s: %v", h.nodeName, err)
@@ -689,33 +734,52 @@ func (h *Handler) UnbindOrphanedPCIDevices(failedAddrs map[string]bool) {
 		unbindFn = unbindDeviceFromDriver
 	}
 
-	for i := range pds.Items {
-		pd := pds.Items[i]
-		if pd.Status.NodeName != h.nodeName || pd.Status.KernelDriverInUse != vfioPCIDriver {
+	for _, pd := range pds {
+		if ctx != nil && ctx.Err() != nil {
+			logrus.Warnf("orphan cleanup aborted on %s: %v", h.nodeName, ctx.Err())
+			return
+		}
+		if pd == nil || pd.Status.NodeName != h.nodeName || pd.Status.KernelDriverInUse != vfioPCIDriver {
 			continue
 		}
-		if failedAddrs[pd.Status.Address] {
-			logrus.Warnf("orphan cleanup skipping %s (%s): failed initial PCIDevice sync", pd.Name, pd.Status.Address)
+		canonicalAddr := strings.TrimSpace(pd.Status.Address)
+		if canonicalAddr == "" {
 			continue
 		}
-		if pciDeviceIsClaimedSlice(&pd, pdcs, h.nodeName) {
+		if failedAddrs[canonicalAddr] {
+			logrus.Warnf("orphan cleanup skipping %s (%s): failed initial PCIDevice sync", pd.Name, canonicalAddr)
+			continue
+		}
+		if pciDeviceIsClaimedSlice(pd, pdcs, h.nodeName) {
 			continue
 		}
 
+		// Lock order: addrLock -> resLock (matching reconcilePCIDeviceClaims and OnRemove).
+		addrLock := h.getAddrLock(canonicalAddr)
+		addrLock.Lock()
 		resLock := h.getResourceLock(pd.Status.ResourceName)
 		resLock.Lock()
+
+		if ctx != nil && ctx.Err() != nil {
+			resLock.Unlock()
+			addrLock.Unlock()
+			logrus.Warnf("orphan cleanup aborted before unbinding %s (%s): %v", pd.Name, canonicalAddr, ctx.Err())
+			return
+		}
 		latestPDCs, cacheErr := h.pdcClient.Cache().List(labels.Everything())
 		if cacheErr != nil {
-			logrus.Warnf("orphan cleanup skipping %s (%s): failed re-checking claim cache: %v", pd.Name, pd.Status.Address, cacheErr)
+			logrus.Warnf("orphan cleanup skipping %s (%s): failed re-checking claim cache: %v", pd.Name, canonicalAddr, cacheErr)
 			resLock.Unlock()
+			addrLock.Unlock()
 			continue
 		}
-		if !pciDeviceIsClaimedSlice(&pd, latestPDCs, h.nodeName) {
-			if unbindErr := unbindFn(pd.Status.Address, vfioPCIDriver); unbindErr != nil {
-				logrus.Warnf("orphan cleanup failed unbinding %s (%s) from %s: %v", pd.Name, pd.Status.Address, vfioPCIDriver, unbindErr)
+		if !pciDeviceIsClaimedSlice(pd, latestPDCs, h.nodeName) && (ctx == nil || ctx.Err() == nil) {
+			if unbindErr := unbindFn(canonicalAddr, vfioPCIDriver); unbindErr != nil {
+				logrus.Warnf("orphan cleanup failed unbinding %s (%s) from %s: %v", pd.Name, canonicalAddr, vfioPCIDriver, unbindErr)
 			}
 		}
 		resLock.Unlock()
+		addrLock.Unlock()
 	}
 }
 

@@ -1,7 +1,9 @@
 package config
 
 import (
+	"context"
 	"sync"
+	"time"
 
 	ctlnetwork "github.com/harvester/harvester-network-controller/pkg/generated/controllers/network.harvesterhci.io"
 	ctlcore "github.com/rancher/wrangler/pkg/generated/controllers/core"
@@ -12,46 +14,87 @@ import (
 	ctlkubevirt "github.com/harvester/pcidevices/pkg/generated/controllers/kubevirt.io"
 )
 
-// InitialSyncGate serializes delayed startup orphan cleanup against the fallback timer and opens
-// PCIDeviceClaim reconciliation once initial sync (or bounded fallback) completes.
+const (
+	DefaultOrphanCleanupTimeout = 15 * time.Second
+	DefaultFallbackOrphanWait   = 2 * time.Second
+)
+
+// InitialSyncGate serializes delayed startup orphan cleanup against the bounded fallback timer
+// and opens PCIDeviceClaim reconciliation once initial sync (or bounded fallback) completes.
 type InitialSyncGate struct {
-	mu            sync.Mutex
-	cond          *sync.Cond
-	orphanRunning bool
-	orphanDone    bool
-	ready         bool
-	readyCh       chan struct{}
+	mu                 sync.Mutex
+	orphanRunning      bool
+	orphanDone         bool
+	orphanDoneCh       chan struct{}
+	orphanCancel       context.CancelFunc
+	ready              bool
+	readyCh            chan struct{}
+	orphanTimeout      time.Duration
+	fallbackOrphanWait time.Duration
 }
 
 func NewInitialSyncGate() *InitialSyncGate {
-	g := &InitialSyncGate{
-		readyCh: make(chan struct{}),
+	return &InitialSyncGate{
+		readyCh:            make(chan struct{}),
+		orphanTimeout:      DefaultOrphanCleanupTimeout,
+		fallbackOrphanWait: DefaultFallbackOrphanWait,
 	}
-	g.cond = sync.NewCond(&g.mu)
-	return g
 }
 
-// TryBeginOrphanCleanup grants exclusive permission to run the one-shot startup orphan cleanup.
-// Returns false if fallback already opened the gate or orphan cleanup has already started/finished.
-func (g *InitialSyncGate) TryBeginOrphanCleanup() bool {
+// SetTimeouts overrides orphan cleanup timeout and fallback wait cap (primarily for tests).
+func (g *InitialSyncGate) SetTimeouts(orphanTimeout, fallbackWait time.Duration) {
 	if g == nil {
-		return true
+		return
+	}
+	g.mu.Lock()
+	if orphanTimeout > 0 {
+		g.orphanTimeout = orphanTimeout
+	}
+	if fallbackWait > 0 {
+		g.fallbackOrphanWait = fallbackWait
+	}
+	g.mu.Unlock()
+}
+
+// TryBeginOrphanCleanup grants exclusive permission to run the one-shot startup orphan cleanup
+// under a bounded cancellable context. Returns (nil, false) if fallback already opened the gate
+// or orphan cleanup has already started/finished.
+func (g *InitialSyncGate) TryBeginOrphanCleanup(parentCtx context.Context) (context.Context, bool) {
+	if g == nil {
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		return parentCtx, true
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.ready || g.orphanDone || g.orphanRunning {
-		return false
+		return nil, false
 	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	timeout := g.orphanTimeout
+	if timeout <= 0 {
+		timeout = DefaultOrphanCleanupTimeout
+	}
+	orphanCtx, cancel := context.WithTimeout(parentCtx, timeout)
 	g.orphanRunning = true
-	return true
+	g.orphanCancel = cancel
+	g.orphanDoneCh = make(chan struct{})
+	return orphanCtx, true
 }
 
-// FinishOrphanCleanupAndMarkReady completes orphan cleanup, opens the gate, and wakes fallback waiters.
+// FinishOrphanCleanupAndMarkReady completes orphan cleanup, opens the gate, and unblocks waiters.
 func (g *InitialSyncGate) FinishOrphanCleanupAndMarkReady() bool {
 	if g == nil {
 		return false
 	}
 	g.mu.Lock()
+	cancel := g.orphanCancel
+	g.orphanCancel = nil
+	doneCh := g.orphanDoneCh
+	g.orphanDoneCh = nil
 	g.orphanRunning = false
 	g.orphanDone = true
 	opened := !g.ready
@@ -59,28 +102,51 @@ func (g *InitialSyncGate) FinishOrphanCleanupAndMarkReady() bool {
 		g.ready = true
 		close(g.readyCh)
 	}
-	g.cond.Broadcast()
 	g.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if doneCh != nil {
+		close(doneCh)
+	}
 	return opened
 }
 
 // MarkReadyFallback opens the gate from the bounded startup fallback timer without running orphan cleanup.
-// If orphan cleanup is currently running, it waits for cleanup to finish instead of racing open.
+// If orphan cleanup is mid-flight, it cancels orphanCtx first and waits bounded by fallbackOrphanWait.
 func (g *InitialSyncGate) MarkReadyFallback() bool {
 	if g == nil {
 		return false
 	}
 	g.mu.Lock()
-	for g.orphanRunning {
-		g.cond.Wait()
+	cancel := g.orphanCancel
+	doneCh := g.orphanDoneCh
+	waitDur := g.fallbackOrphanWait
+	if waitDur <= 0 {
+		waitDur = DefaultFallbackOrphanWait
 	}
+	g.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if doneCh != nil {
+		timer := time.NewTimer(waitDur)
+		select {
+		case <-doneCh:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+
+	g.mu.Lock()
 	if g.ready {
 		g.mu.Unlock()
 		return false
 	}
 	g.ready = true
 	close(g.readyCh)
-	g.cond.Broadcast()
 	g.mu.Unlock()
 	return true
 }
@@ -121,7 +187,7 @@ type FactoryManager struct {
 	Cfg            *rest.Config
 
 	InitialSyncGate  *InitialSyncGate
-	RunOrphanCleanup func(failedAddrs map[string]bool)
+	RunOrphanCleanup func(ctx context.Context, failedAddrs map[string]bool)
 }
 
 func NewFactoryManager(

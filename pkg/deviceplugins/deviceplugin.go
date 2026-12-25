@@ -81,9 +81,10 @@ func (dp *PCIDevicePlugin) AddDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDevi
 		dp.lock.Lock()
 		if d, ok := dp.devices[addr]; ok && d.claimed {
 			changed := d.health != pluginapi.Unhealthy || d.iommuGroup != ""
+			d.claimGen++
+			d.stateSeq++
 			d.health = pluginapi.Unhealthy
 			d.iommuGroup = ""
-			d.stateSeq++
 			if changed {
 				dp.notifyUpdateLocked()
 			}

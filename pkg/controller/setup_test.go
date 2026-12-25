@@ -72,7 +72,8 @@ func TestInitialSyncFallbackTimerBlocksLateOrphanCleanup(t *testing.T) {
 		t.Fatal("expected fallback timer to open InitialSyncGate")
 	}
 	require.True(t, gate.IsReady())
-	require.False(t, gate.TryBeginOrphanCleanup(), "late initial sync must NOT run orphan cleanup after fallback opened gate")
+	_, ok := gate.TryBeginOrphanCleanup(context.Background())
+	require.False(t, ok, "late initial sync must NOT run orphan cleanup after fallback opened gate")
 
 	require.Eventually(t, func() bool {
 		return len(ctl.getEnqueued()) == 1
@@ -80,30 +81,51 @@ func TestInitialSyncFallbackTimerBlocksLateOrphanCleanup(t *testing.T) {
 	require.Equal(t, []string{"node1-claim"}, ctl.getEnqueued())
 }
 
-func TestInitialSyncFallbackWaitsForInFlightOrphanCleanup(t *testing.T) {
+func TestInitialSyncFallbackCancelsAndBoundsInFlightOrphanCleanup(t *testing.T) {
+	// 1. Cooperative orphan cleanup sees orphanCtx canceled by MarkReadyFallback and finishes cleanly.
 	gate := config.NewInitialSyncGate()
-	require.True(t, gate.TryBeginOrphanCleanup())
-	require.False(t, gate.TryBeginOrphanCleanup(), "duplicate orphan cleanup must be rejected")
+	gate.SetTimeouts(5*time.Second, 500*time.Millisecond)
+
+	orphanCtx, ok := gate.TryBeginOrphanCleanup(context.Background())
+	require.True(t, ok)
+	require.NotNil(t, orphanCtx)
+	_, dupOK := gate.TryBeginOrphanCleanup(context.Background())
+	require.False(t, dupOK, "duplicate orphan cleanup must be rejected")
+
+	cleanupExited := make(chan struct{})
+	go func() {
+		defer close(cleanupExited)
+		<-orphanCtx.Done()
+		gate.FinishOrphanCleanupAndMarkReady()
+	}()
 
 	fallbackDone := make(chan bool, 1)
 	go func() {
 		fallbackDone <- gate.MarkReadyFallback()
 	}()
 
-	// Fallback must block while orphan cleanup is actively running (never concurrently open gate).
 	select {
-	case <-fallbackDone:
-		t.Fatal("MarkReadyFallback must wait while orphan cleanup is running")
-	case <-time.After(40 * time.Millisecond):
+	case <-cleanupExited:
+	case <-time.After(time.Second):
+		t.Fatal("expected MarkReadyFallback to cancel orphanCtx")
 	}
-	require.False(t, gate.IsReady())
-
-	require.True(t, gate.FinishOrphanCleanupAndMarkReady())
-	require.True(t, gate.IsReady())
 	select {
 	case openedByFallback := <-fallbackDone:
-		require.False(t, openedByFallback, "fallback must observe gate already opened by orphan cleanup")
+		require.False(t, openedByFallback, "cleanup finished and opened gate cleanly after cancellation")
 	case <-time.After(time.Second):
-		t.Fatal("MarkReadyFallback did not unblock after FinishOrphanCleanupAndMarkReady")
+		t.Fatal("MarkReadyFallback did not return after cleanup finished")
 	}
+	require.True(t, gate.IsReady())
+
+	// 2. Even if an orphan cleanup goroutine hangs ignoring ctx, MarkReadyFallback still opens bounded!
+	gateHung := config.NewInitialSyncGate()
+	gateHung.SetTimeouts(5*time.Second, 40*time.Millisecond)
+	hungCtx, ok := gateHung.TryBeginOrphanCleanup(context.Background())
+	require.True(t, ok)
+
+	start := time.Now()
+	require.True(t, gateHung.MarkReadyFallback(), "fallback must open gate once bounded wait elapses")
+	require.Less(t, time.Since(start), time.Second)
+	require.Error(t, hungCtx.Err(), "orphanCtx must be canceled before fallback opens gate")
+	require.True(t, gateHung.IsReady())
 }

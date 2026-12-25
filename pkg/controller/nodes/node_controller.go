@@ -50,7 +50,7 @@ type handler struct {
 	usbClaimCtl              ctl.USBDeviceClaimController
 	virtClient               kubecli.KubevirtClient
 	syncGate                 *config.InitialSyncGate
-	orphanCleanupFn          func() func(failedAddrs map[string]bool)
+	orphanCleanupFn          func() func(ctx context.Context, failedAddrs map[string]bool)
 	initialSyncOnce          sync.Once
 	pciListFn                func() (*ghw.PCIInfo, error)
 	reconcilePCIFn           func(nodeName string, pci *ghw.PCIInfo, skipAddresses []string) (map[string]bool, error)
@@ -95,7 +95,7 @@ func Register(ctx context.Context, management *config.FactoryManager) error {
 		usbClaimCtl:              usbClaimCtl,
 		virtClient:               virtClient,
 		syncGate:                 management.InitialSyncGate,
-		orphanCleanupFn:          func() func(map[string]bool) { return management.RunOrphanCleanup },
+		orphanCleanupFn:          func() func(context.Context, map[string]bool) { return management.RunOrphanCleanup },
 	}
 
 	nodeCtl.OnChange(ctx, reconcilePCIDevices, h.reconcileNodeDevices)
@@ -181,7 +181,8 @@ func (h *handler) reconcileNodeDevices(name string, node *v1beta1.Node) (*v1beta
 
 func (h *handler) completeInitialSync(failedAddrs map[string]bool) {
 	if h.syncGate != nil {
-		if !h.syncGate.TryBeginOrphanCleanup() {
+		orphanCtx, ok := h.syncGate.TryBeginOrphanCleanup(h.ctx)
+		if !ok {
 			return
 		}
 		finished := false
@@ -192,7 +193,7 @@ func (h *handler) completeInitialSync(failedAddrs map[string]bool) {
 		}()
 		if h.orphanCleanupFn != nil {
 			if cleanup := h.orphanCleanupFn(); cleanup != nil {
-				cleanup(failedAddrs)
+				cleanup(orphanCtx, failedAddrs)
 			}
 		}
 		h.syncGate.FinishOrphanCleanupAndMarkReady()
@@ -203,7 +204,11 @@ func (h *handler) completeInitialSync(failedAddrs map[string]bool) {
 	h.initialSyncOnce.Do(func() {
 		if h.orphanCleanupFn != nil {
 			if cleanup := h.orphanCleanupFn(); cleanup != nil {
-				cleanup(failedAddrs)
+				ctx := h.ctx
+				if ctx == nil {
+					ctx = context.Background()
+				}
+				cleanup(ctx, failedAddrs)
 			}
 		}
 		EnqueueLocalPCIDeviceClaims(h.pciDeviceClaimController, h.nodeName)

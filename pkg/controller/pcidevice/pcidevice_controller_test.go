@@ -191,6 +191,28 @@ func TestReconcilePCIDevicesPreservesNewlyCreatedCRWhenUpdateStatusFailsAndDetec
 	failedAddrs, err = hOutage.ReconcilePCIDevices("node1")
 	require.Error(t, err)
 	require.Nil(t, failedAddrs, "total outage must return nil failedAddrs so initialSyncOnce is not burned")
+
+	// 3. Codex R2-P1-4: Empty or nil ghw PCI list returns (nil, err) and NEVER deletes existing CRs.
+	emptyClient := fake.NewSimpleClientset(&v1beta1.PCIDevice{
+		ObjectMeta: metav1.ObjectMeta{Name: "node1-000004000", Labels: map[string]string{"nodename": "node1"}},
+		Status:     v1beta1.PCIDeviceStatus{Address: "0000:04:00.0", NodeName: "node1"},
+	})
+	hEmpty := Handler{
+		client:                  fakeclients.PCIDevicesClient(emptyClient.DevicesV1beta1().PCIDevices),
+		sriovNetworkDeviceCache: fakeclients.SriovDevicesCache(emptyClient.DevicesV1beta1().SRIOVNetworkDevices),
+		pci:                     &ghw.PCIInfo{},
+		groupPathsFn:            func() ([]string, error) { return []string{}, nil },
+	}
+	failedAddrs, err = hEmpty.ReconcilePCIDevices("node1")
+	require.Error(t, err)
+	require.Nil(t, failedAddrs)
+	_, getErr = emptyClient.DevicesV1beta1().PCIDevices().Get(context.TODO(), "node1-000004000", metav1.GetOptions{})
+	require.NoError(t, getErr, "empty PCI discovery must never delete existing PCIDevice CRs")
+
+	hEmpty.pci = nil
+	failedAddrs, err = hEmpty.ReconcilePCIDevices("node1")
+	require.Error(t, err)
+	require.Nil(t, failedAddrs)
 }
 
 func Test_identifyPCIBridgeAddresses(t *testing.T) {

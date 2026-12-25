@@ -158,8 +158,10 @@ func TestReconcileNodeDevicesInitialSyncOrderAndOnceSemantics(t *testing.T) {
 		pciListFn:                func() (*ghw.PCIInfo, error) { return &ghw.PCIInfo{}, nil },
 		skipManagedNICFn:         func(string) ([]string, error) { return nil, nil },
 		postPCIReconcileFn:       func() error { return nil },
-		orphanCleanupFn: func() func(map[string]bool) {
-			return func(failedAddrs map[string]bool) {
+		orphanCleanupFn: func() func(context.Context, map[string]bool) {
+			return func(ctx context.Context, failedAddrs map[string]bool) {
+				require.NotNil(t, ctx)
+				require.NoError(t, ctx.Err())
 				require.False(t, gate.IsReady(), "orphan cleanup must run strictly BEFORE gate.MarkReady()")
 				orphanCalls++
 				orphanFailedArg = failedAddrs
@@ -213,8 +215,8 @@ func TestReconcileNodeDevicesInitialSyncOrderAndOnceSemantics(t *testing.T) {
 		skipManagedNICFn:         func(string) ([]string, error) { return nil, nil },
 		postPCIReconcileFn:       func() error { return nil },
 		reconcilePCIFn:           func(string, *ghw.PCIInfo, []string) (map[string]bool, error) { return map[string]bool{}, nil },
-		orphanCleanupFn: func() func(map[string]bool) {
-			return func(map[string]bool) { lateOrphanCalls++ }
+		orphanCleanupFn: func() func(context.Context, map[string]bool) {
+			return func(context.Context, map[string]bool) { lateOrphanCalls++ }
 		},
 	}
 	_, err = hLate.reconcileNodeDevices("node1", node)

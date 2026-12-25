@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -896,6 +897,7 @@ func (dp *PCIDevicePlugin) Allocate(
 	type verifiedAlloc struct {
 		devID     string
 		gen       uint64
+		finalSeq  uint64
 		liveGroup string
 	}
 	allVerified := make([]verifiedAlloc, 0)
@@ -923,15 +925,16 @@ func (dp *PCIDevicePlugin) Allocate(
 				return nil, fmt.Errorf("device %s is not claimed by plugin %s", devID, dp.resourceName)
 			}
 			gen := d.claimGen
+			seqBefore := d.stateSeq
 			dp.lock.Unlock()
 
 			liveGroup, ready, reason := dp.probeLiveVFIO(devID)
 
 			dp.lock.Lock()
 			d, ok = dp.devices[devID]
-			if !ok || !d.claimed || d.claimGen != gen {
+			if !ok || !d.claimed || d.claimGen != gen || d.stateSeq != seqBefore {
 				dp.lock.Unlock()
-				return nil, fmt.Errorf("device %s claim changed during allocation in plugin %s", devID, dp.resourceName)
+				return nil, fmt.Errorf("device %s state changed during allocation in plugin %s", devID, dp.resourceName)
 			}
 			if !ready {
 				changed := d.health != pluginapi.Unhealthy
@@ -965,13 +968,19 @@ func (dp *PCIDevicePlugin) Allocate(
 				changed = true
 			}
 			d.driver = vfioDriverName
+			d.stateSeq++
+			finalSeq := d.stateSeq
 			if changed {
-				d.stateSeq++
 				dp.notifyUpdateLocked()
 			}
 			dp.lock.Unlock()
 
-			allVerified = append(allVerified, verifiedAlloc{devID: devID, gen: gen, liveGroup: liveGroup})
+			allVerified = append(allVerified, verifiedAlloc{
+				devID:     devID,
+				gen:       gen,
+				finalSeq:  finalSeq,
+				liveGroup: liveGroup,
+			})
 			seenDevices[devID] = struct{}{}
 			allocatedDevices = append(allocatedDevices, devID)
 			if len(deviceSpecs) == 0 {
@@ -999,15 +1008,16 @@ func (dp *PCIDevicePlugin) Allocate(
 		resp.ContainerResponses = append(resp.ContainerResponses, containerResponse)
 	}
 
-	// Final whole-allocation consistency check under dp.lock so a concurrent RemoveDevice/AddDevice
-	// on an earlier device during a multi-device probe rejects the entire Allocate request.
+	// Final whole-allocation consistency check under dp.lock so any concurrent state/health/group
+	// or claim change on an earlier device rejects the entire Allocate request.
 	if len(allVerified) > 0 {
 		dp.lock.Lock()
 		for _, v := range allVerified {
 			d, ok := dp.devices[v.devID]
-			if !ok || !d.claimed || d.claimGen != v.gen {
+			if !ok || !d.claimed || d.claimGen != v.gen || d.stateSeq != v.finalSeq ||
+				d.health != pluginapi.Healthy || d.iommuGroup != v.liveGroup {
 				dp.lock.Unlock()
-				return nil, fmt.Errorf("device %s claim changed before multi-device allocation completed in plugin %s", v.devID, dp.resourceName)
+				return nil, fmt.Errorf("device %s state changed before multi-device allocation completed in plugin %s", v.devID, dp.resourceName)
 			}
 		}
 		dp.lock.Unlock()
@@ -1165,15 +1175,20 @@ func (dp *PCIDevicePlugin) register(epochCtx context.Context) error {
 	return err
 }
 
-// prepareSocketPathForListen removes a dead stale socket file only after confirming no active
-// listener is serving on dp.socketPath, preventing unlinking a socket owned by a live peer.
+// prepareSocketPathForListen removes a dead stale Unix socket only after Lstat confirms ModeSocket
+// and DialTimeout fails with ECONNREFUSED/ENOENT; non-sockets, symlinks, active listeners, and
+// inconclusive dial errors (timeouts/EACCES) are never unlinked.
 func (dp *PCIDevicePlugin) prepareSocketPathForListen() error {
-	fi, err := os.Stat(dp.socketPath)
+	fi, err := os.Lstat(dp.socketPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return err
+	}
+	if fi.Mode()&os.ModeSocket == 0 {
+		logrus.Warnf("device plugin %s refusing to unlink non-socket path %s (mode %s)", dp.resourceName, dp.socketPath, fi.Mode())
+		return fmt.Errorf("path %s is not a unix socket (mode %s)", dp.socketPath, fi.Mode())
 	}
 	conn, dialErr := net.DialTimeout("unix", dp.socketPath, socketActiveDialTimeout)
 	if dialErr == nil {
@@ -1181,14 +1196,18 @@ func (dp *PCIDevicePlugin) prepareSocketPathForListen() error {
 		logrus.Warnf("device plugin %s refusing to unlink active socket %s (in use by another listener)", dp.resourceName, dp.socketPath)
 		return fmt.Errorf("socket %s is actively served by another listener", dp.socketPath)
 	}
-	cur, statErr := os.Stat(dp.socketPath)
+	if !errors.Is(dialErr, syscall.ECONNREFUSED) && !errors.Is(dialErr, os.ErrNotExist) && !errors.Is(dialErr, syscall.ENOENT) {
+		logrus.Warnf("device plugin %s refusing to unlink socket %s after inconclusive dial error: %v", dp.resourceName, dp.socketPath, dialErr)
+		return fmt.Errorf("socket %s probe inconclusive: %w", dp.socketPath, dialErr)
+	}
+	cur, statErr := os.Lstat(dp.socketPath)
 	if statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
 			return nil
 		}
 		return statErr
 	}
-	if !os.SameFile(fi, cur) {
+	if !os.SameFile(fi, cur) || cur.Mode()&os.ModeSocket == 0 {
 		return fmt.Errorf("socket %s inode changed while checking stale status", dp.socketPath)
 	}
 	if err := os.Remove(dp.socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {

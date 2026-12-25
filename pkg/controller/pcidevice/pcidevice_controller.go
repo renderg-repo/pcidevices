@@ -48,6 +48,9 @@ func NewHandler(client ctl.PCIDeviceClient, pci *ghw.PCIInfo, nodeCache ctlcorev
 // ReconcilePCIDevices reconciles all local PCI devices, continuing past single-device errors and
 // reporting their PCI addresses in failedAddrs so healthy devices still refresh their IOMMU groups.
 func (h *Handler) ReconcilePCIDevices(nodename string) (map[string]bool, error) {
+	if h.pci == nil || len(h.pci.Devices) == 0 {
+		return nil, fmt.Errorf("no PCI devices discovered on node %s", nodename)
+	}
 	groupPathsFn := h.groupPathsFn
 	if groupPathsFn == nil {
 		groupPathsFn = iommu.GroupPaths
