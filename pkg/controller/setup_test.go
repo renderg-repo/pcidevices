@@ -128,4 +128,41 @@ func TestInitialSyncFallbackCancelsAndBoundsInFlightOrphanCleanup(t *testing.T) 
 	require.Less(t, time.Since(start), time.Second)
 	require.Error(t, hungCtx.Err(), "orphanCtx must be canceled before fallback opens gate")
 	require.True(t, gateHung.IsReady())
+
+	// 3. Codex R3-P1-1: Concurrent MarkReadyFallback vs TryBeginOrphanCleanup race stress:
+	// fallbackTriggered is latched before releasing mu, so TryBeginOrphanCleanup can never start after fallback begins.
+	for iter := 0; iter < 50; iter++ {
+		g := config.NewInitialSyncGate()
+		g.SetTimeouts(5*time.Second, 20*time.Millisecond)
+		var wg sync.WaitGroup
+		var fallbackFinished, orphanStartedAfterFallback bool
+		var mu sync.Mutex
+
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			g.MarkReadyFallback()
+			mu.Lock()
+			fallbackFinished = true
+			mu.Unlock()
+		}()
+		go func() {
+			defer wg.Done()
+			ctx, ok := g.TryBeginOrphanCleanup(context.Background())
+			if ok {
+				mu.Lock()
+				if fallbackFinished {
+					orphanStartedAfterFallback = true
+				}
+				mu.Unlock()
+				_ = ctx
+				g.FinishOrphanCleanupAndMarkReady()
+			}
+		}()
+		wg.Wait()
+		require.False(t, orphanStartedAfterFallback, "orphan cleanup must never start after MarkReadyFallback completes")
+		require.True(t, g.IsReady())
+		_, lateOK := g.TryBeginOrphanCleanup(context.Background())
+		require.False(t, lateOK)
+	}
 }

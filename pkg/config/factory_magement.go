@@ -25,6 +25,7 @@ type InitialSyncGate struct {
 	mu                 sync.Mutex
 	orphanRunning      bool
 	orphanDone         bool
+	fallbackTriggered  bool
 	orphanDoneCh       chan struct{}
 	orphanCancel       context.CancelFunc
 	ready              bool
@@ -68,7 +69,7 @@ func (g *InitialSyncGate) TryBeginOrphanCleanup(parentCtx context.Context) (cont
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.ready || g.orphanDone || g.orphanRunning {
+	if g.ready || g.orphanDone || g.orphanRunning || g.fallbackTriggered {
 		return nil, false
 	}
 	if parentCtx == nil {
@@ -120,6 +121,7 @@ func (g *InitialSyncGate) MarkReadyFallback() bool {
 		return false
 	}
 	g.mu.Lock()
+	g.fallbackTriggered = true
 	cancel := g.orphanCancel
 	doneCh := g.orphanDoneCh
 	waitDur := g.fallbackOrphanWait

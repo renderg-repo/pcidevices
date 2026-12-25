@@ -446,18 +446,22 @@ func TestReconcileGateUnconditionalStartNoMutateAndOnRemoveActiveClaims(t *testi
 
 func TestUnbindOrphanedPCIDevicesSkipsFailedAndRechecksUnderLock(t *testing.T) {
 	failedPD := &v1beta1.PCIDevice{
-		ObjectMeta: v1.ObjectMeta{Name: "node1-000001000"},
+		ObjectMeta: v1.ObjectMeta{Name: "node1-000001000", Labels: map[string]string{"nodename": "node1"}},
 		Status:     v1beta1.PCIDeviceStatus{Address: "0000:01:00.0", NodeName: "node1", ResourceName: "r/a", KernelDriverInUse: vfioPCIDriver},
 	}
 	racedPD := &v1beta1.PCIDevice{
-		ObjectMeta: v1.ObjectMeta{Name: "node1-000002000"},
+		ObjectMeta: v1.ObjectMeta{Name: "node1-000002000", Labels: map[string]string{"nodename": "node1"}},
 		Status:     v1beta1.PCIDeviceStatus{Address: "0000:02:00.0", NodeName: "node1", ResourceName: "r/b", KernelDriverInUse: vfioPCIDriver},
 	}
 	realOrphanPD := &v1beta1.PCIDevice{
-		ObjectMeta: v1.ObjectMeta{Name: "node1-000003000"},
+		ObjectMeta: v1.ObjectMeta{Name: "node1-000003000", Labels: map[string]string{"nodename": "node1"}},
 		Status:     v1beta1.PCIDeviceStatus{Address: "0000:03:00.0", NodeName: "node1", ResourceName: "r/c", KernelDriverInUse: vfioPCIDriver},
 	}
-	cs := fake.NewSimpleClientset(failedPD, racedPD, realOrphanPD)
+	remoteNodePD := &v1beta1.PCIDevice{
+		ObjectMeta: v1.ObjectMeta{Name: "node2-000004000", Labels: map[string]string{"nodename": "node2"}},
+		Status:     v1beta1.PCIDeviceStatus{Address: "0000:04:00.0", NodeName: "node2", ResourceName: "r/d", KernelDriverInUse: vfioPCIDriver},
+	}
+	cs := fake.NewSimpleClientset(failedPD, racedPD, realOrphanPD, remoteNodePD)
 	cache := &fakeClaimCache{}
 	listCalls := 0
 	cache.onList = func() {
@@ -695,7 +699,45 @@ func TestResourceNameChangeMigrationAndIdentityMismatchRejection(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, prevBind, bindCalls.Load(), "mismatched OwnerReference UID must fail closed")
 
-	// 4. Normal OnRemove removes plugin and cleans addrToResource.
+	// 4. Codex R3-P2-2: Stale deleting Claim with mismatched OwnerReference UID skips host disablePassthrough
+	// and returns (pdc, nil) so Wrangler removes its finalizer cleanly.
+	// (a) When another active Claim holds the same address, active plugin must remain untouched!
+	pdRecreated := pdRenamed.DeepCopy()
+	pdRecreated.UID = types.UID("new-recreated-uid")
+	_, err = cs.DevicesV1beta1().PCIDevices().Update(context.Background(), pdRecreated, v1.UpdateOptions{})
+	require.NoError(t, err)
+
+	activeReplacement := &v1beta1.PCIDeviceClaim{
+		ObjectMeta: v1.ObjectMeta{Name: "active-replacement-claim"},
+		Spec:       v1beta1.PCIDeviceClaimSpec{NodeName: "node1", Address: "0000:04:00.0"},
+	}
+	pdcCtl.cache.setClaims(activeReplacement)
+	staleDelClaim := &v1beta1.PCIDeviceClaim{
+		ObjectMeta: v1.ObjectMeta{
+			Name:              "stale-old-claim",
+			DeletionTimestamp: &now,
+			OwnerReferences:   []v1.OwnerReference{{Kind: "PCIDevice", Name: pdRecreated.Name, UID: types.UID("old-deleted-uid")}},
+		},
+		Spec: v1beta1.PCIDeviceClaimSpec{NodeName: "node1", Address: "0000:04:00.0"},
+	}
+	unbindBeforeStale := unbindCalls.Load()
+	_, err = h.OnRemove(staleDelClaim.Name, staleDelClaim)
+	require.NoError(t, err, "stale deleting claim must return nil so finalizer is removed")
+	require.Equal(t, unbindBeforeStale, unbindCalls.Load(), "stale deleting claim must NOT unbind recreated host device")
+	require.Contains(t, h.devicePlugins, newRes, "active replacement claim must keep plugin alive")
+
+	// (b) When NO other active Claim holds the address, stale deleting claim still skips host unbind,
+	// cleans up the residual plugin, and returns nil.
+	pdcCtl.cache.setClaims(staleDelClaim)
+	_, err = h.OnRemove(staleDelClaim.Name, staleDelClaim)
+	require.NoError(t, err)
+	require.Equal(t, unbindBeforeStale, unbindCalls.Load(), "stale deleting claim must NOT call disablePassthrough")
+	require.NotContains(t, h.devicePlugins, newRes, "residual plugin cleaned up when no other active claim holds address")
+	require.NotContains(t, h.addrToResource, "0000:04:00.0")
+
+	// 5. Normal re-register + OnRemove removes plugin and cleans addrToResource.
+	_, err = h.reconcilePCIDeviceClaims(pdc.Name, pdc)
+	require.NoError(t, err)
 	pdcDel := pdc.DeepCopy()
 	pdcDel.DeletionTimestamp = &now
 	_, err = h.OnRemove(pdcDel.Name, pdcDel)
@@ -703,7 +745,7 @@ func TestResourceNameChangeMigrationAndIdentityMismatchRejection(t *testing.T) {
 	require.NotContains(t, h.devicePlugins, newRes)
 	require.NotContains(t, h.addrToResource, "0000:04:00.0")
 
-	// 5. Codex R2-P2-1: Concurrent reconcile + OnRemove on same address serializes cleanly under addrLock -> resLocks.
+	// 6. Codex R2-P2-1: Concurrent reconcile + OnRemove on same address serializes cleanly under addrLock -> resLocks.
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {

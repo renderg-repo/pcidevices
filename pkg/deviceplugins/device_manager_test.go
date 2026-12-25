@@ -898,6 +898,72 @@ func TestR1Regressions(t *testing.T) {
 	require.Greater(t, dpSeq.devices["0000:04:00.0"].claimGen, genBefore, "AddDevice with empty liveGroup must bump claimGen")
 	dpSeq.lock.Unlock()
 
+	// (d) Codex R3-P1-2: Failed reconcileDeviceHealth on an ALREADY Unhealthy device STILL bumps stateSeq
+	// so an earlier in-flight Allocate that saw Healthy cannot overwrite the newer failure.
+	fhUnhealthy := newFakeDeviceHandler()
+	fhUnhealthy.setDevice(hostRoot, "0000:04:00.0", "114", "vfio-pci", 0, true)
+	dpUnhealthy := newPCIDevicePluginWithHandler(context.Background(), []*PCIDevice{
+		{pciID: "0000:04:00.0", pciAddress: "0000:04:00.0", iommuGroup: "114", driver: "vfio-pci"},
+	}, resName, fhUnhealthy)
+	dpUnhealthy.deviceRoot = hostRoot
+	// NewPCIDevicePlugin initializes health=Unhealthy. Start Allocate while live probe succeeds, pause it mid-probe.
+	allocInProbe := make(chan struct{})
+	releaseAlloc := make(chan struct{})
+	var allocHooked int32
+	fhUnhealthy.mu.Lock()
+	fhUnhealthy.probeHook = func(addr string) {
+		if addr == "0000:04:00.0" && atomic.CompareAndSwapInt32(&allocHooked, 0, 1) {
+			close(allocInProbe)
+			<-releaseAlloc
+		}
+	}
+	fhUnhealthy.mu.Unlock()
+
+	allocErrCh := make(chan error, 1)
+	go func() {
+		_, aErr := dpUnhealthy.Allocate(context.Background(), &pluginapi.AllocateRequest{
+			ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIDs: []string{"0000:04:00.0"}}},
+		})
+		allocErrCh <- aErr
+	}()
+	<-allocInProbe
+
+	// Now VFIO fails and reconcileDeviceHealth runs on the ALREADY-Unhealthy device -> must bump stateSeq!
+	dpUnhealthy.lock.Lock()
+	seqBeforeFail := dpUnhealthy.devices["0000:04:00.0"].stateSeq
+	dpUnhealthy.lock.Unlock()
+	fhUnhealthy.setCharDevice(filepath.Join(hostRoot, vfioDevicePath, "114"), false)
+	dpUnhealthy.reconcileDeviceHealth()
+	dpUnhealthy.lock.Lock()
+	require.Greater(t, dpUnhealthy.devices["0000:04:00.0"].stateSeq, seqBeforeFail, "failed reconcileDeviceHealth must bump stateSeq even when already Unhealthy")
+	dpUnhealthy.lock.Unlock()
+
+	// Restore char device so the resumed Allocate probe finishes reading ready=true, then verify Allocate is REJECTED by stateSeq mismatch!
+	fhUnhealthy.setCharDevice(filepath.Join(hostRoot, vfioDevicePath, "114"), true)
+	close(releaseAlloc)
+	allocErr := <-allocErrCh
+	require.Error(t, allocErr)
+	require.Contains(t, allocErr.Error(), "state changed during allocation")
+	require.Equal(t, 0, dpUnhealthy.GetCount(), "stale Allocate must NOT promote Unhealthy device back to Healthy")
+
+	// (e) Codex R3-P2-1: Duplicate devID across multiple ContainerRequests in a single Allocate succeeds cleanly.
+	fhDup := newFakeDeviceHandler()
+	fhDup.setDevice(hostRoot, "0000:04:00.0", "114", "vfio-pci", 0, true)
+	dpDup := newPCIDevicePluginWithHandler(context.Background(), []*PCIDevice{
+		{pciID: "0000:04:00.0", pciAddress: "0000:04:00.0", iommuGroup: "114", driver: "vfio-pci"},
+	}, resName, fhDup)
+	dpDup.deviceRoot = hostRoot
+	dupResp, dupErr := dpDup.Allocate(context.Background(), &pluginapi.AllocateRequest{
+		ContainerRequests: []*pluginapi.ContainerAllocateRequest{
+			{DevicesIDs: []string{"0000:04:00.0"}},
+			{DevicesIDs: []string{"0000:04:00.0"}},
+		},
+	})
+	require.NoError(t, dupErr)
+	require.Len(t, dupResp.ContainerResponses, 2)
+	require.Equal(t, "/dev/vfio/114", dupResp.ContainerResponses[0].Devices[1].HostPath)
+	require.Equal(t, "/dev/vfio/114", dupResp.ContainerResponses[1].Devices[1].HostPath)
+
 	// 6. Codex R1-P1-2 + Dynamic /dev/vfio directory creation recovery.
 	dir2 := t.TempDir()
 	dynRoot := filepath.Join(dir2, "hostroot")

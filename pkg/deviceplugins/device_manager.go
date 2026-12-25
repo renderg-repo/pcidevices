@@ -784,8 +784,14 @@ func (dp *PCIDevicePlugin) reconcileDeviceHealth() {
 				logrus.Warnf("Updated IOMMU group for PCI device %s: %s -> %s", o.addr, oldGroup, o.liveGroup)
 			}
 		}
-		if devChanged {
+		if !o.ready {
+			// Always advance stateSeq on a failed probe (even if already Unhealthy) so an older
+			// in-flight Allocate probe that saw Healthy earlier cannot overwrite this newer failure.
 			d.stateSeq++
+		} else if devChanged {
+			d.stateSeq++
+		}
+		if devChanged {
 			changed = true
 		}
 	}
@@ -900,7 +906,8 @@ func (dp *PCIDevicePlugin) Allocate(
 		finalSeq  uint64
 		liveGroup string
 	}
-	allVerified := make([]verifiedAlloc, 0)
+	selectedByDev := make(map[string]*verifiedAlloc)
+	verifiedOrder := make([]string, 0)
 
 	for _, request := range r.ContainerRequests {
 		containerResponse := &pluginapi.ContainerAllocateResponse{}
@@ -918,28 +925,55 @@ func (dp *PCIDevicePlugin) Allocate(
 			if _, dup := seenDevices[devID]; dup {
 				continue
 			}
-			dp.lock.Lock()
-			d, ok := dp.devices[devID]
-			if !ok || !d.claimed {
-				dp.lock.Unlock()
-				return nil, fmt.Errorf("device %s is not claimed by plugin %s", devID, dp.resourceName)
-			}
-			gen := d.claimGen
-			seqBefore := d.stateSeq
-			dp.lock.Unlock()
 
-			liveGroup, ready, reason := dp.probeLiveVFIO(devID)
-
-			dp.lock.Lock()
-			d, ok = dp.devices[devID]
-			if !ok || !d.claimed || d.claimGen != gen || d.stateSeq != seqBefore {
+			var liveGroup string
+			if existing, alreadyVerified := selectedByDev[devID]; alreadyVerified {
+				// Reuse the verified live group for duplicate devIDs across ContainerRequests without
+				// bumping stateSeq a second time and invalidating this Allocate call's own final check.
+				liveGroup = existing.liveGroup
+			} else {
+				dp.lock.Lock()
+				d, ok := dp.devices[devID]
+				if !ok || !d.claimed {
+					dp.lock.Unlock()
+					return nil, fmt.Errorf("device %s is not claimed by plugin %s", devID, dp.resourceName)
+				}
+				gen := d.claimGen
+				seqBefore := d.stateSeq
 				dp.lock.Unlock()
-				return nil, fmt.Errorf("device %s state changed during allocation in plugin %s", devID, dp.resourceName)
-			}
-			if !ready {
-				changed := d.health != pluginapi.Unhealthy
-				d.health = pluginapi.Unhealthy
-				if liveGroup != "" && d.iommuGroup != liveGroup {
+
+				var (
+					ready  bool
+					reason string
+				)
+				liveGroup, ready, reason = dp.probeLiveVFIO(devID)
+
+				dp.lock.Lock()
+				d, ok = dp.devices[devID]
+				if !ok || !d.claimed || d.claimGen != gen || d.stateSeq != seqBefore {
+					dp.lock.Unlock()
+					return nil, fmt.Errorf("device %s state changed during allocation in plugin %s", devID, dp.resourceName)
+				}
+				if !ready {
+					changed := d.health != pluginapi.Unhealthy
+					d.health = pluginapi.Unhealthy
+					if liveGroup != "" && d.iommuGroup != liveGroup {
+						oldGroup := d.iommuGroup
+						d.iommuGroup = liveGroup
+						changed = true
+						if oldGroup != "" {
+							logrus.Warnf("Updated IOMMU group for PCI device %s: %s -> %s", devID, oldGroup, liveGroup)
+						}
+					}
+					d.stateSeq++
+					if changed {
+						dp.notifyUpdateLocked()
+					}
+					dp.lock.Unlock()
+					return nil, fmt.Errorf("device %s failed live VFIO verification (%s)", devID, reason)
+				}
+				changed := false
+				if d.iommuGroup != liveGroup {
 					oldGroup := d.iommuGroup
 					d.iommuGroup = liveGroup
 					changed = true
@@ -947,40 +981,27 @@ func (dp *PCIDevicePlugin) Allocate(
 						logrus.Warnf("Updated IOMMU group for PCI device %s: %s -> %s", devID, oldGroup, liveGroup)
 					}
 				}
+				if d.health != pluginapi.Healthy {
+					d.health = pluginapi.Healthy
+					changed = true
+				}
+				d.driver = vfioDriverName
+				d.stateSeq++
+				finalSeq := d.stateSeq
 				if changed {
-					d.stateSeq++
 					dp.notifyUpdateLocked()
 				}
 				dp.lock.Unlock()
-				return nil, fmt.Errorf("device %s failed live VFIO verification (%s)", devID, reason)
-			}
-			changed := false
-			if d.iommuGroup != liveGroup {
-				oldGroup := d.iommuGroup
-				d.iommuGroup = liveGroup
-				changed = true
-				if oldGroup != "" {
-					logrus.Warnf("Updated IOMMU group for PCI device %s: %s -> %s", devID, oldGroup, liveGroup)
-				}
-			}
-			if d.health != pluginapi.Healthy {
-				d.health = pluginapi.Healthy
-				changed = true
-			}
-			d.driver = vfioDriverName
-			d.stateSeq++
-			finalSeq := d.stateSeq
-			if changed {
-				dp.notifyUpdateLocked()
-			}
-			dp.lock.Unlock()
 
-			allVerified = append(allVerified, verifiedAlloc{
-				devID:     devID,
-				gen:       gen,
-				finalSeq:  finalSeq,
-				liveGroup: liveGroup,
-			})
+				selectedByDev[devID] = &verifiedAlloc{
+					devID:     devID,
+					gen:       gen,
+					finalSeq:  finalSeq,
+					liveGroup: liveGroup,
+				}
+				verifiedOrder = append(verifiedOrder, devID)
+			}
+
 			seenDevices[devID] = struct{}{}
 			allocatedDevices = append(allocatedDevices, devID)
 			if len(deviceSpecs) == 0 {
@@ -1008,11 +1029,11 @@ func (dp *PCIDevicePlugin) Allocate(
 		resp.ContainerResponses = append(resp.ContainerResponses, containerResponse)
 	}
 
-	// Final whole-allocation consistency check under dp.lock so any concurrent state/health/group
-	// or claim change on an earlier device rejects the entire Allocate request.
-	if len(allVerified) > 0 {
+	// Final whole-allocation consistency check under dp.lock across all unique selected devices.
+	if len(verifiedOrder) > 0 {
 		dp.lock.Lock()
-		for _, v := range allVerified {
+		for _, devID := range verifiedOrder {
+			v := selectedByDev[devID]
 			d, ok := dp.devices[v.devID]
 			if !ok || !d.claimed || d.claimGen != v.gen || d.stateSeq != v.finalSeq ||
 				d.health != pluginapi.Healthy || d.iommuGroup != v.liveGroup {

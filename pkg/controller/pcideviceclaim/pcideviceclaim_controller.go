@@ -35,6 +35,8 @@ const (
 	syncGateRequeueDelay = 2 * time.Second
 )
 
+var errStaleOwnerUID = errors.New("PCIDevice ownerReference UID mismatch")
+
 type Controller struct {
 	PCIDeviceClaims v1beta1gen.PCIDeviceClaimController
 }
@@ -89,8 +91,16 @@ func (h *Handler) getResourceLock(resourceName string) *sync.Mutex {
 
 // lockResourcesOrdered acquires per-resource mutexes in lexicographical order to prevent lock cycles.
 func (h *Handler) lockResourcesOrdered(r1, r2 string) func() {
+	if r1 == "" && r2 == "" {
+		return func() {}
+	}
 	if r1 == "" || r1 == r2 {
 		mu := h.getResourceLock(r2)
+		mu.Lock()
+		return mu.Unlock
+	}
+	if r2 == "" {
+		mu := h.getResourceLock(r1)
 		mu.Lock()
 		return mu.Unlock
 	}
@@ -181,6 +191,13 @@ func (h *Handler) OnRemove(_ string, pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCID
 	// Get PCIDevice for the PCIDeviceClaim and verify node/address identity consistency.
 	pd, canonicalAddr, err := h.getValidatedPCIDeviceForClaim(pdc)
 	if err != nil {
+		if errors.Is(err, errStaleOwnerUID) {
+			logrus.Warnf("skipping host disablePassthrough for stale deleting claim %s: %v", pdc.Name, err)
+			if cleanupErr := h.cleanupStaleClaimPlugin(pdc, pd); cleanupErr != nil {
+				return pdc, cleanupErr
+			}
+			return pdc, nil
+		}
 		logrus.Errorf("Error getting claim's device: %s", err)
 		return pdc, err
 	}
@@ -613,7 +630,7 @@ func validateClaimDeviceBinding(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDeviceCla
 			continue
 		}
 		if owner.Name == pd.Name && owner.UID != "" && pd.UID != owner.UID {
-			return "", fmt.Errorf("PCIDevice %s UID %q does not match claim %s ownerReference UID %q", pd.Name, pd.UID, pdc.Name, owner.UID)
+			return "", fmt.Errorf("%w: PCIDevice %s UID %q does not match claim %s ownerReference UID %q", errStaleOwnerUID, pd.Name, pd.UID, pdc.Name, owner.UID)
 		}
 	}
 	return pdAddr, nil
@@ -626,9 +643,87 @@ func (h *Handler) getValidatedPCIDeviceForClaim(pdc *v1beta1.PCIDeviceClaim) (*v
 	}
 	canonicalAddr, err := validateClaimDeviceBinding(pd, pdc)
 	if err != nil {
-		return nil, "", err
+		return pd, "", err
 	}
 	return pd, canonicalAddr, nil
+}
+
+// cleanupStaleClaimPlugin removes residual plugin registration for a stale deleting claim whose
+// owner PCIDevice was recreated, without unbinding the recreated host device and only when no
+// other active claim on this node holds the same PCI address.
+func (h *Handler) cleanupStaleClaimPlugin(pdc *v1beta1.PCIDeviceClaim, pd *v1beta1.PCIDevice) error {
+	addr := strings.TrimSpace(pdc.Spec.Address)
+	if addr == "" && pd != nil {
+		addr = strings.TrimSpace(pd.Status.Address)
+	}
+	if addr == "" {
+		return nil
+	}
+
+	addrLock := h.getAddrLock(addr)
+	addrLock.Lock()
+	defer addrLock.Unlock()
+
+	if h.pdcClient != nil {
+		claims, err := h.pdcClient.Cache().List(labels.Everything())
+		if err != nil {
+			return fmt.Errorf("failed listing cached claims while cleaning stale claim %s: %w", pdc.Name, err)
+		}
+		for _, other := range claims {
+			if other == nil || other.Name == pdc.Name || other.DeletionTimestamp != nil {
+				continue
+			}
+			if other.Spec.NodeName == h.nodeName && strings.TrimSpace(other.Spec.Address) == addr {
+				return nil
+			}
+		}
+	}
+
+	targetRes := ""
+	if pd != nil {
+		targetRes = pd.Status.ResourceName
+	}
+	trackedRes, unlockRes := h.lockForAddressMigration(addr, targetRes)
+	defer unlockRes()
+
+	pdcNorm := pdc.DeepCopy()
+	pdcNorm.Spec.Address = addr
+	removeRes := func(res string) error {
+		if res == "" {
+			return nil
+		}
+		h.lock.Lock()
+		dp := deviceplugins.Find(res, h.devicePlugins)
+		h.lock.Unlock()
+		if dp == nil {
+			return nil
+		}
+		if err := dp.RemoveDevice(nil, pdcNorm); err != nil {
+			return err
+		}
+		if dp.ActiveClaimCount() == 0 {
+			h.lock.Lock()
+			delete(h.devicePlugins, res)
+			h.lock.Unlock()
+			if err := dp.Stop(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if err := removeRes(trackedRes); err != nil {
+		return err
+	}
+	if targetRes != "" && targetRes != trackedRes {
+		if err := removeRes(targetRes); err != nil {
+			return err
+		}
+	}
+	h.lock.Lock()
+	delete(h.addrToResource, addr)
+	h.lock.Unlock()
+	return nil
 }
 
 func (h *Handler) getPCIDeviceForClaim(pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCIDevice, error) {
@@ -704,15 +799,8 @@ func (h *Handler) UnbindOrphanedPCIDevices(ctx context.Context, failedAddrs map[
 	}
 
 	var pds []*v1beta1.PCIDevice
-	if h.pdCache != nil {
-		cachedPDs, err := h.pdCache.List(labels.Everything())
-		if err != nil {
-			logrus.Warnf("orphan cleanup skipped: failed listing cached PCIDevices on %s: %v", h.nodeName, err)
-			return
-		}
-		pds = cachedPDs
-	} else {
-		pdList, err := h.pdClient.List(metav1.ListOptions{})
+	if h.pdClient != nil {
+		pdList, err := h.pdClient.List(metav1.ListOptions{LabelSelector: fmt.Sprintf("nodename=%s", h.nodeName)})
 		if err != nil {
 			logrus.Warnf("orphan cleanup skipped: failed listing PCIDevices on %s: %v", h.nodeName, err)
 			return
@@ -721,6 +809,15 @@ func (h *Handler) UnbindOrphanedPCIDevices(ctx context.Context, failedAddrs map[
 		for i := range pdList.Items {
 			pds[i] = &pdList.Items[i]
 		}
+	} else if h.pdCache != nil {
+		cachedPDs, err := h.pdCache.List(labels.Everything())
+		if err != nil {
+			logrus.Warnf("orphan cleanup skipped: failed listing cached PCIDevices on %s: %v", h.nodeName, err)
+			return
+		}
+		pds = cachedPDs
+	} else {
+		return
 	}
 
 	pdcs, err := h.pdcClient.Cache().List(labels.Everything())
