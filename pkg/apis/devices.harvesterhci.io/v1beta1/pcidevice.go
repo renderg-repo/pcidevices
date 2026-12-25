@@ -84,9 +84,12 @@ func extractVendorNameFromBrackets(vendorName string) string {
 	// Make a Regex to say we only want
 	reg, err := regexp.Compile(`\[([^\]]+)\]`)
 	if err != nil {
-		fmt.Printf("%v", err)
+		return strip(strings.Split(vendorName, " ")[0])
 	}
 	matches := reg.FindStringSubmatch(vendorName)
+	if len(matches) < 2 {
+		return strip(strings.Split(vendorName, " ")[0])
+	}
 	preSlash := strings.Split(matches[1], "/")[0]
 	return strip(preSlash)
 }
@@ -128,6 +131,8 @@ func (status *PCIDeviceStatus) Update(dev *pci.Device, hostname string, iommuGro
 	group, ok := iommuGroups[dev.Address]
 	if ok {
 		status.IOMMUGroup = strconv.Itoa(group)
+	} else {
+		status.IOMMUGroup = ""
 	}
 	status.KernelDriverInUse = dev.Driver
 	status.NodeName = hostname

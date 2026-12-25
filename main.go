@@ -19,6 +19,7 @@ import (
 
 	"github.com/harvester/pcidevices/pkg/apis/devices.harvesterhci.io/v1beta1"
 	"github.com/harvester/pcidevices/pkg/controller"
+	"github.com/harvester/pcidevices/pkg/util/pciids"
 )
 
 const (
@@ -71,6 +72,7 @@ func main() {
 }
 
 func run(kubeConfig string) error {
+	pciids.ApplyCustomOverrides()
 	ctx := signals.SetupSignalContext()
 
 	var cfg *rest.Config

@@ -48,10 +48,20 @@ spec:
               readOnly: true
             - mountPath: /dev/bus
               name: dev-bus
+          {{- if and .Values.customPciIds .Values.customPciIds.configMapName }}
+            - mountPath: /etc/pcidevices/custom.ids
+              name: custom-pci-ids
+              subPath: custom.ids
+              readOnly: true
+          {{- end }}
           env:
           {{- if .Values.debug }}
             - name: DEBUG_LOGGING
               value: "true"
+          {{- end }}
+          {{- if and .Values.customPciIds .Values.customPciIds.configMapName }}
+            - name: CUSTOM_PCI_IDS_PATH
+              value: /etc/pcidevices/custom.ids
           {{- end }}
             - name: GHW_DISABLE_WARNINGS
               value: "1"
@@ -103,3 +113,9 @@ spec:
             path: /dev/bus
             type: Directory
           name: dev-bus
+      {{- if and .Values.customPciIds .Values.customPciIds.configMapName }}
+        - configMap:
+            name: {{ .Values.customPciIds.configMapName }}
+            optional: true
+          name: custom-pci-ids
+      {{- end }}
