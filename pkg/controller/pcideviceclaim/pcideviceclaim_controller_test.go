@@ -1,14 +1,25 @@
 package pcideviceclaim
 
 import (
+	"context"
+	"errors"
+	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	"github.com/harvester/pcidevices/pkg/apis/devices.harvesterhci.io/v1beta1"
+	"github.com/harvester/pcidevices/pkg/config"
+	"github.com/harvester/pcidevices/pkg/deviceplugins"
+	"github.com/harvester/pcidevices/pkg/generated/clientset/versioned/fake"
+	v1beta1gen "github.com/harvester/pcidevices/pkg/generated/controllers/devices.harvesterhci.io/v1beta1"
+	"github.com/harvester/pcidevices/pkg/util/fakeclients"
 )
 
 func TestHandler_getOrphanedPCIDevices(t *testing.T) {
@@ -164,4 +175,374 @@ func Test_permitHostDeviceInKubevirtWithExternalResourceDevices(t *testing.T) {
 	assert.True(reflect.DeepEqual(kvCopy.Spec.Configuration.PermittedHostDevices, kubevirtCR.Spec.Configuration.PermittedHostDevices), "expected to find no changes in the kubevirt CR")
 	assert.Len(kvCopy.Spec.Configuration.PermittedHostDevices.PciHostDevices, 1, "expected to find one device added")
 	assert.True(kvCopy.Spec.Configuration.PermittedHostDevices.PciHostDevices[0].ExternalResourceProvider, "expected external resource provider to be updated")
+}
+
+type fakeClaimCache struct {
+	v1beta1gen.PCIDeviceClaimCache
+	mu     sync.RWMutex
+	claims []*v1beta1.PCIDeviceClaim
+	onList func()
+}
+
+func (f *fakeClaimCache) setClaims(claims ...*v1beta1.PCIDeviceClaim) {
+	f.mu.Lock()
+	f.claims = claims
+	f.mu.Unlock()
+}
+
+func (f *fakeClaimCache) List(_ labels.Selector) ([]*v1beta1.PCIDeviceClaim, error) {
+	f.mu.RLock()
+	fn := f.onList
+	f.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	out := make([]*v1beta1.PCIDeviceClaim, len(f.claims))
+	copy(out, f.claims)
+	return out, nil
+}
+
+type fakeClaimController struct {
+	v1beta1gen.PCIDeviceClaimController
+	client        fakeclients.PCIDeviceClaimsClient
+	cache         *fakeClaimCache
+	mu            sync.Mutex
+	statusUpdates []*v1beta1.PCIDeviceClaim
+}
+
+func (f *fakeClaimController) Cache() v1beta1gen.PCIDeviceClaimCache {
+	return f.cache
+}
+
+func (f *fakeClaimController) UpdateStatus(d *v1beta1.PCIDeviceClaim) (*v1beta1.PCIDeviceClaim, error) {
+	f.mu.Lock()
+	f.statusUpdates = append(f.statusUpdates, d.DeepCopy())
+	f.mu.Unlock()
+	return f.client.UpdateStatus(d)
+}
+
+type mockDeviceHandler struct {
+	mu      sync.RWMutex
+	groups  map[string]string
+	drivers map[string]string
+	vfioOK  map[string]bool
+}
+
+func (m *mockDeviceHandler) GetDeviceIOMMUGroup(_, addr string) (string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.groups[addr], nil
+}
+
+func (m *mockDeviceHandler) GetDeviceDriver(_, addr string) (string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.drivers[addr], nil
+}
+
+func (m *mockDeviceHandler) GetDeviceNumaNode(_, _ string) int { return 0 }
+
+func (m *mockDeviceHandler) GetDevicePCIID(_, _ string) (string, error) { return "10de:2204", nil }
+
+func (m *mockDeviceHandler) CharDeviceExists(p string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	base := filepath.Base(p)
+	if base == "vfio" {
+		return true
+	}
+	return m.vfioOK[base]
+}
+
+func TestPCIDeviceIsClaimedAndGetPCIDeviceForClaimSafety(t *testing.T) {
+	dev := &v1beta1.PCIDevice{
+		ObjectMeta: v1.ObjectMeta{Name: "node1-000004000", UID: types.UID("uid-gpu0")},
+		Status:     v1beta1.PCIDeviceStatus{Address: "0000:04:00.0", NodeName: "node1", KernelDriverInUse: vfioPCIDriver},
+	}
+	// Earlier claim with OwnerReferences == nil must NOT short-circuit matching of later claim.
+	nilOwnerOther := v1beta1.PCIDeviceClaim{
+		ObjectMeta: v1.ObjectMeta{Name: "node1-other"},
+		Spec:       v1beta1.PCIDeviceClaimSpec{NodeName: "node1", Address: "0000:99:00.0"},
+	}
+	// Cross-node claim with same PCI address must NOT match node1.
+	remoteClaim := v1beta1.PCIDeviceClaim{
+		ObjectMeta: v1.ObjectMeta{Name: "node2-000004000"},
+		Spec:       v1beta1.PCIDeviceClaimSpec{NodeName: "node2", Address: "0000:04:00.0"},
+	}
+	// Multi-OwnerReference match via UID.
+	uidClaim := v1beta1.PCIDeviceClaim{
+		ObjectMeta: v1.ObjectMeta{
+			Name: "node1-000004000",
+			OwnerReferences: []v1.OwnerReference{
+				{Kind: "OtherKind", Name: "irrelevant"},
+				{Kind: "PCIDevice", Name: "different-name", UID: types.UID("uid-gpu0")},
+			},
+		},
+		Spec: v1beta1.PCIDeviceClaimSpec{NodeName: "node1", Address: "0000:04:00.0"},
+	}
+	require.False(t, pciDeviceIsClaimed(dev, &v1beta1.PCIDeviceClaimList{Items: []v1beta1.PCIDeviceClaim{nilOwnerOther, remoteClaim}}, "node1"))
+	require.True(t, pciDeviceIsClaimed(dev, &v1beta1.PCIDeviceClaimList{Items: []v1beta1.PCIDeviceClaim{nilOwnerOther, uidClaim}}, "node1"))
+
+	// Address fallback on same node when OwnerReferences is nil.
+	addrOnlyClaim := v1beta1.PCIDeviceClaim{
+		ObjectMeta: v1.ObjectMeta{Name: "node1-addr-only"},
+		Spec:       v1beta1.PCIDeviceClaimSpec{NodeName: "node1", Address: "0000:04:00.0"},
+	}
+	require.True(t, pciDeviceIsClaimed(dev, &v1beta1.PCIDeviceClaimList{Items: []v1beta1.PCIDeviceClaim{addrOnlyClaim}}, "node1"))
+
+	// getPCIDeviceForClaim safely traverses OwnerReferences and falls back to PCIDeviceNameForHostname.
+	cs := fake.NewSimpleClientset(dev)
+	h := &Handler{pdClient: fakeclients.PCIDevicesClient(cs.DevicesV1beta1().PCIDevices)}
+	got, err := h.getPCIDeviceForClaim(&addrOnlyClaim)
+	require.NoError(t, err)
+	require.Equal(t, dev.Name, got.Name)
+
+	multiOwnerClaim := &v1beta1.PCIDeviceClaim{
+		ObjectMeta: v1.ObjectMeta{
+			Name: "claim-multi",
+			OwnerReferences: []v1.OwnerReference{
+				{Kind: "Other", Name: "wrong"},
+				{Kind: "PCIDevice", Name: dev.Name},
+			},
+		},
+	}
+	got, err = h.getPCIDeviceForClaim(multiOwnerClaim)
+	require.NoError(t, err)
+	require.Equal(t, dev.Name, got.Name)
+}
+
+func TestReconcileGateUnconditionalStartNoMutateAndOnRemoveActiveClaims(t *testing.T) {
+	const resName = "nvidia.com/GA102_GEFORCE_RTX_3090"
+	mh := &mockDeviceHandler{
+		groups:  map[string]string{"0000:04:00.0": "114", "0000:85:00.0": "18"},
+		drivers: map[string]string{"0000:04:00.0": vfioPCIDriver, "0000:85:00.0": vfioPCIDriver},
+		vfioOK:  map[string]bool{"114": false, "18": false},
+	}
+	deviceplugins.SetHandler(mh)
+	t.Cleanup(func() { deviceplugins.SetHandler(nil) })
+
+	pd1 := &v1beta1.PCIDevice{
+		ObjectMeta: v1.ObjectMeta{Name: "node1-000004000"},
+		Status: v1beta1.PCIDeviceStatus{
+			Address: "0000:04:00.0", NodeName: "node1", ResourceName: resName, IOMMUGroup: "114", KernelDriverInUse: "nouveau",
+		},
+	}
+	pd2 := &v1beta1.PCIDevice{
+		ObjectMeta: v1.ObjectMeta{Name: "node1-000085000"},
+		Status: v1beta1.PCIDeviceStatus{
+			Address: "0000:85:00.0", NodeName: "node1", ResourceName: resName, IOMMUGroup: "18", KernelDriverInUse: "nouveau",
+		},
+	}
+	pdc1 := &v1beta1.PCIDeviceClaim{
+		ObjectMeta: v1.ObjectMeta{Name: "node1-000004000"},
+		Spec:       v1beta1.PCIDeviceClaimSpec{NodeName: "node1", Address: "0000:04:00.0"},
+	}
+	pdc2 := &v1beta1.PCIDeviceClaim{
+		ObjectMeta: v1.ObjectMeta{Name: "node1-000085000"},
+		Spec:       v1beta1.PCIDeviceClaimSpec{NodeName: "node1", Address: "0000:85:00.0"},
+	}
+	remotePDC := &v1beta1.PCIDeviceClaim{
+		ObjectMeta: v1.ObjectMeta{Name: "node2-000004000"},
+		Spec:       v1beta1.PCIDeviceClaimSpec{NodeName: "node2", Address: "0000:04:00.0"},
+	}
+
+	cs := fake.NewSimpleClientset(pd1, pd2, pdc1, pdc2)
+	cache := &fakeClaimCache{}
+	pdcCtl := &fakeClaimController{
+		client: fakeclients.PCIDeviceClaimsClient(cs.DevicesV1beta1().PCIDeviceClaims),
+		cache:  cache,
+	}
+
+	gate := config.NewInitialSyncGate()
+	startCount := 0
+	h := &Handler{
+		ctx:                  context.Background(),
+		pdcClient:            pdcCtl,
+		pdClient:             fakeclients.PCIDevicesClient(cs.DevicesV1beta1().PCIDevices),
+		nodeName:             "node1",
+		syncGate:             gate,
+		resourceLocks:        make(map[string]*sync.Mutex),
+		devicePlugins:        make(map[string]*deviceplugins.PCIDevicePlugin),
+		permitHostDeviceFn:   func(*v1beta1.PCIDevice) error { return nil },
+		attemptEnableFn:      func(*v1beta1.PCIDevice, *v1beta1.PCIDeviceClaim) error { return nil },
+		disablePassthroughFn: func(*v1beta1.PCIDevice) error { return nil },
+		startPluginFn: func(dp *deviceplugins.PCIDevicePlugin) error {
+			startCount++
+			return nil
+		},
+	}
+
+	// 1. Remote claim is ignored immediately; local claim is deferred while gate is closed.
+	_, err := h.reconcilePCIDeviceClaims(remotePDC.Name, remotePDC)
+	require.NoError(t, err)
+	_, err = h.reconcilePCIDeviceClaims(pdc1.Name, pdc1)
+	require.NoError(t, err)
+	require.Empty(t, h.devicePlugins, "must not create plugin before InitialSyncGate opens")
+
+	// 2. Open gate: /dev/vfio/114 is not ready yet -> plugin MUST STILL be stored & started unconditionally,
+	// reconcile returns error, input pdc1 is NOT mutated, and PassthroughEnabled is NOT persisted!
+	gate.MarkReady()
+	_, err = h.reconcilePCIDeviceClaims(pdc1.Name, pdc1)
+	require.Error(t, err)
+	require.False(t, pdc1.Status.PassthroughEnabled, "input informer object must never be mutated")
+	require.Empty(t, pdcCtl.statusUpdates, "must not persist PassthroughEnabled=true before live VFIO is ready")
+	require.Contains(t, h.devicePlugins, resName)
+	require.Equal(t, 1, startCount, "plugin must start unconditionally even when PassthroughEnabled==false and !ready")
+
+	// 3. Once /dev/vfio/114 becomes ready, reconcile succeeds and persists PassthroughEnabled=true.
+	mh.mu.Lock()
+	mh.vfioOK["114"] = true
+	mh.mu.Unlock()
+	_, err = h.reconcilePCIDeviceClaims(pdc1.Name, pdc1)
+	require.NoError(t, err)
+	require.False(t, pdc1.Status.PassthroughEnabled, "original input object stays unmutated")
+	require.Len(t, pdcCtl.statusUpdates, 1)
+	require.True(t, pdcCtl.statusUpdates[0].Status.PassthroughEnabled)
+	require.Equal(t, 2, startCount, "else branch double-check starts plugin if !dp.Started()")
+
+	// 4. Add second GPU while its /dev/vfio/18 is still unhealthy -> ActiveClaimCount()==2, GetCount()==1.
+	_, err = h.reconcilePCIDeviceClaims(pdc2.Name, pdc2)
+	require.Error(t, err)
+	dp := h.devicePlugins[resName]
+	require.Equal(t, 2, dp.ActiveClaimCount())
+	require.Equal(t, 1, dp.GetCount())
+
+	// 5. Remove first (healthy) claim -> second (unhealthy) claim keeps ActiveClaimCount()==1 so plugin stays alive!
+	now := v1.Now()
+	pdc1Del := pdc1.DeepCopy()
+	pdc1Del.DeletionTimestamp = &now
+	_, err = h.OnRemove(pdc1Del.Name, pdc1Del)
+	require.NoError(t, err)
+	require.Contains(t, h.devicePlugins, resName, "OnRemove must check ActiveClaimCount(), not healthy GetCount()")
+	require.Equal(t, 1, dp.ActiveClaimCount())
+	require.Equal(t, 0, dp.GetCount())
+
+	// 6. Remove second claim -> ActiveClaimCount()==0 deletes and stops plugin cleanly without Sleep(5s).
+	pdc2Del := pdc2.DeepCopy()
+	pdc2Del.DeletionTimestamp = &now
+	_, err = h.OnRemove(pdc2Del.Name, pdc2Del)
+	require.NoError(t, err)
+	require.NotContains(t, h.devicePlugins, resName)
+}
+
+func TestUnbindOrphanedPCIDevicesSkipsFailedAndRechecksUnderLock(t *testing.T) {
+	failedPD := &v1beta1.PCIDevice{
+		ObjectMeta: v1.ObjectMeta{Name: "node1-000001000"},
+		Status:     v1beta1.PCIDeviceStatus{Address: "0000:01:00.0", NodeName: "node1", ResourceName: "r/a", KernelDriverInUse: vfioPCIDriver},
+	}
+	racedPD := &v1beta1.PCIDevice{
+		ObjectMeta: v1.ObjectMeta{Name: "node1-000002000"},
+		Status:     v1beta1.PCIDeviceStatus{Address: "0000:02:00.0", NodeName: "node1", ResourceName: "r/b", KernelDriverInUse: vfioPCIDriver},
+	}
+	realOrphanPD := &v1beta1.PCIDevice{
+		ObjectMeta: v1.ObjectMeta{Name: "node1-000003000"},
+		Status:     v1beta1.PCIDeviceStatus{Address: "0000:03:00.0", NodeName: "node1", ResourceName: "r/c", KernelDriverInUse: vfioPCIDriver},
+	}
+	cs := fake.NewSimpleClientset(failedPD, racedPD, realOrphanPD)
+	cache := &fakeClaimCache{}
+	listCalls := 0
+	cache.onList = func() {
+		listCalls++
+		if listCalls == 2 {
+			// Simulate claim appearing right before re-check under resLock for racedPD.
+			cache.setClaims(&v1beta1.PCIDeviceClaim{
+				ObjectMeta: v1.ObjectMeta{Name: "node1-000002000"},
+				Spec:       v1beta1.PCIDeviceClaimSpec{NodeName: "node1", Address: "0000:02:00.0"},
+			})
+		}
+	}
+	pdcCtl := &fakeClaimController{cache: cache}
+
+	var unbound []string
+	h := &Handler{
+		pdcClient:     pdcCtl,
+		pdClient:      fakeclients.PCIDevicesClient(cs.DevicesV1beta1().PCIDevices),
+		nodeName:      "node1",
+		resourceLocks: make(map[string]*sync.Mutex),
+		unbindDriverFn: func(addr, driver string) error {
+			unbound = append(unbound, addr+":"+driver)
+			return errors.New("simulated unbind warning must not panic")
+		},
+	}
+
+	h.UnbindOrphanedPCIDevices(map[string]bool{"0000:01:00.0": true})
+	require.Equal(t, []string{"0000:03:00.0:vfio-pci"}, unbound)
+}
+
+func TestOnDeviceChangeCacheFirstAndIOMMUDriftDetection(t *testing.T) {
+	const resName = "nvidia.com/GA102_GEFORCE_RTX_3090"
+	mh := &mockDeviceHandler{
+		groups:  map[string]string{"0000:04:00.0": "118"},
+		drivers: map[string]string{"0000:04:00.0": vfioPCIDriver},
+		vfioOK:  map[string]bool{"118": true},
+	}
+	deviceplugins.SetHandler(mh)
+	t.Cleanup(func() { deviceplugins.SetHandler(nil) })
+
+	pd := &v1beta1.PCIDevice{
+		ObjectMeta: v1.ObjectMeta{Name: "node1-000004000", UID: types.UID("uid-1")},
+		Status: v1beta1.PCIDeviceStatus{
+			Address: "0000:04:00.0", NodeName: "node1", ResourceName: resName, IOMMUGroup: "118", KernelDriverInUse: vfioPCIDriver,
+		},
+	}
+	// Note: pd.Kind/APIVersion intentionally empty and pdc has NO nodename label (matches informer cache reality).
+	pdc := &v1beta1.PCIDeviceClaim{
+		ObjectMeta: v1.ObjectMeta{
+			Name: "node1-000004000",
+			OwnerReferences: []v1.OwnerReference{
+				{Kind: "PCIDevice", Name: pd.Name, UID: pd.UID},
+			},
+		},
+		Spec: v1beta1.PCIDeviceClaimSpec{NodeName: "node1", Address: "0000:04:00.0"},
+	}
+
+	dp, ready, err := deviceplugins.Create(context.Background(), resName, pd, pdc)
+	require.NoError(t, err)
+	require.True(t, ready)
+
+	cache := &fakeClaimCache{claims: []*v1beta1.PCIDeviceClaim{pdc}}
+	h := &Handler{
+		pdcClient:     &fakeClaimController{cache: cache},
+		nodeName:      "node1",
+		devicePlugins: map[string]*deviceplugins.PCIDevicePlugin{resName: dp},
+	}
+
+	// 1. Different node -> ignored.
+	otherNode := pd.DeepCopy()
+	otherNode.Status.NodeName = "node2"
+	keys, err := h.OnDeviceChange("", "", otherNode)
+	require.NoError(t, err)
+	require.Empty(t, keys)
+
+	// 2. Unclaimed device -> early exit nil without lock contention.
+	unclaimed := &v1beta1.PCIDevice{
+		ObjectMeta: v1.ObjectMeta{Name: "node1-000099000"},
+		Status:     v1beta1.PCIDeviceStatus{Address: "0000:99:00.0", NodeName: "node1", ResourceName: "other/dev"},
+	}
+	keys, err = h.OnDeviceChange("", "", unclaimed)
+	require.NoError(t, err)
+	require.Empty(t, keys)
+
+	// 3. Matching claim, vfio-pci, claimed, IOMMU group matches (118 == 118) -> no requeue needed.
+	keys, err = h.OnDeviceChange("", "", pd)
+	require.NoError(t, err)
+	require.Empty(t, keys)
+
+	// 4. IOMMU group drifted (114 != cached 118) while still vfio-pci -> MUST enqueue matching claim!
+	drifted := pd.DeepCopy()
+	drifted.Status.IOMMUGroup = "114"
+	keys, err = h.OnDeviceChange("", "", drifted)
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	require.Equal(t, pdc.Name, keys[0].Name)
+
+	// 5. Driver drifted away from vfio-pci (e.g. after reboot) -> MUST enqueue matching claim!
+	rebound := pd.DeepCopy()
+	rebound.Status.KernelDriverInUse = "nouveau"
+	keys, err = h.OnDeviceChange("", "", rebound)
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	require.Equal(t, pdc.Name, keys[0].Name)
 }

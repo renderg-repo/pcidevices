@@ -15,6 +15,7 @@ import (
 	"github.com/u-root/u-root/pkg/kmodule"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/kubecli"
@@ -37,14 +38,20 @@ type Controller struct {
 }
 
 type Handler struct {
-	ctx           context.Context
-	pdcClient     v1beta1gen.PCIDeviceClaimController
-	pdClient      v1beta1gen.PCIDeviceClient
-	virtClient    kubecli.KubevirtClient
-	nodeName      string
-	lock          sync.Mutex
-	resourceLocks map[string]*sync.Mutex
-	devicePlugins map[string]*deviceplugins.PCIDevicePlugin
+	ctx                  context.Context
+	pdcClient            v1beta1gen.PCIDeviceClaimController
+	pdClient             v1beta1gen.PCIDeviceClient
+	virtClient           kubecli.KubevirtClient
+	nodeName             string
+	syncGate             *config.InitialSyncGate
+	lock                 sync.Mutex
+	resourceLocks        map[string]*sync.Mutex
+	devicePlugins        map[string]*deviceplugins.PCIDevicePlugin
+	permitHostDeviceFn   func(pd *v1beta1.PCIDevice) error
+	attemptEnableFn      func(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDeviceClaim) error
+	disablePassthroughFn func(pd *v1beta1.PCIDevice) error
+	unbindDriverFn       func(addr, driver string) error
+	startPluginFn        func(dp *deviceplugins.PCIDevicePlugin) error
 }
 
 func (h *Handler) getResourceLock(resourceName string) *sync.Mutex {
@@ -80,6 +87,7 @@ func Register(ctx context.Context, management *config.FactoryManager) error {
 		pdClient:      pdClient,
 		nodeName:      nodeName,
 		virtClient:    virtClient,
+		syncGate:      management.InitialSyncGate,
 		resourceLocks: make(map[string]*sync.Mutex),
 		devicePlugins: make(map[string]*deviceplugins.PCIDevicePlugin),
 	}
@@ -89,10 +97,8 @@ func Register(ctx context.Context, management *config.FactoryManager) error {
 	// Watch to check for updates to pcidevices. This can happen on reboot as devices are set to reflect the correct
 	// driver in use by said device. This helps ensure that associated claim is reconciled to trigger rebind if needed
 	relatedresource.WatchClusterScoped(ctx, "PCIDeviceToClaimReconcile", handler.OnDeviceChange, pdcClient, pdClient)
-	err = handler.unbindOrphanedPCIDevices()
-	if err != nil {
-		return err
-	}
+	// Defer orphan cleanup until after the node's first PCIDevice reconcile completes.
+	management.RunOrphanCleanup = handler.UnbindOrphanedPCIDevices
 	// Load VFIO drivers when controller starts instead of repeatedly in the reconcile loop
 	loadVfioDrivers()
 	return nil
@@ -122,7 +128,11 @@ func (h *Handler) OnRemove(_ string, pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCID
 	defer resLock.Unlock()
 
 	// Disable PCI Passthrough by unbinding from the vfio-pci device driver
-	err = h.disablePassthrough(pd)
+	if h.disablePassthroughFn != nil {
+		err = h.disablePassthroughFn(pd)
+	} else {
+		err = h.disablePassthrough(pd)
+	}
 	if err != nil {
 		return pdc, err
 	}
@@ -197,7 +207,7 @@ func bindDeviceToVFIOPCIDriver(pd *v1beta1.PCIDevice) error {
 // Enabling passthrough for a PCI Device requires two steps:
 // 1. Bind the device to the vfio-pci driver in the host
 // 2. Add device to DevicePlugin so KubeVirt will recognize it
-func (h Handler) enablePassthrough(pd *v1beta1.PCIDevice) error {
+func (h *Handler) enablePassthrough(pd *v1beta1.PCIDevice) error {
 	err := bindDeviceToVFIOPCIDriver(pd)
 	if err != nil {
 		return err
@@ -244,18 +254,52 @@ func unbindDeviceFromDriver(addr string, driver string) error {
 }
 
 func pciDeviceIsClaimed(pd *v1beta1.PCIDevice, pdcs *v1beta1.PCIDeviceClaimList, nodeName string) bool {
-	for _, pdc := range pdcs.Items {
-		if pd.Status.NodeName != nodeName {
+	if pdcs == nil {
+		return false
+	}
+	slice := make([]*v1beta1.PCIDeviceClaim, len(pdcs.Items))
+	for i := range pdcs.Items {
+		slice[i] = &pdcs.Items[i]
+	}
+	return pciDeviceIsClaimedSlice(pd, slice, nodeName)
+}
+
+func pciDeviceIsClaimedSlice(pd *v1beta1.PCIDevice, pdcs []*v1beta1.PCIDeviceClaim, nodeName string) bool {
+	if pd == nil || pd.Status.NodeName != nodeName {
+		return false
+	}
+	for _, pdc := range pdcs {
+		if pdc == nil {
 			continue
 		}
-		if pdc.OwnerReferences == nil {
-			return false
+		if pdc.Spec.NodeName != "" && pdc.Spec.NodeName != nodeName {
+			continue
 		}
-		if pdc.OwnerReferences[0].Name == pd.Name {
+		for _, owner := range pdc.OwnerReferences {
+			if owner.Kind != "" && owner.Kind != "PCIDevice" {
+				continue
+			}
+			if owner.Name == pd.Name || (pd.UID != "" && owner.UID == pd.UID) {
+				return true
+			}
+		}
+		if pdc.Spec.NodeName == nodeName && pdc.Spec.Address != "" && pdc.Spec.Address == pd.Status.Address {
 			return true
 		}
 	}
 	return false
+}
+
+func claimMatchesDevice(v *v1beta1.PCIDeviceClaim, pd *v1beta1.PCIDevice) bool {
+	for _, owner := range v.GetOwnerReferences() {
+		if owner.Kind != "" && owner.Kind != "PCIDevice" {
+			continue
+		}
+		if owner.Name == pd.Name || (pd.UID != "" && owner.UID == pd.UID) {
+			return true
+		}
+	}
+	return v.Spec.Address != "" && v.Spec.Address == pd.Status.Address
 }
 
 // A PCI Device is considered orphaned if it is bound to vfio-pci,
@@ -277,8 +321,11 @@ func getOrphanedPCIDevices(
 }
 
 func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCIDeviceClaim, error) {
-
 	if pdc == nil || pdc.DeletionTimestamp != nil || (pdc.Spec.NodeName != h.nodeName) {
+		return pdc, nil
+	}
+	if h.syncGate != nil && !h.syncGate.IsReady() {
+		logrus.Debugf("deferring PCIDeviceClaim %s reconcile until initial PCIDevice sync completes", pdc.Name)
 		return pdc, nil
 	}
 
@@ -294,12 +341,21 @@ func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim
 	resLock.Lock()
 	defer resLock.Unlock()
 
-	if err := h.permitHostDeviceInKubeVirt(pd); err != nil {
+	if h.permitHostDeviceFn != nil {
+		err = h.permitHostDeviceFn(pd)
+	} else {
+		err = h.permitHostDeviceInKubeVirt(pd)
+	}
+	if err != nil {
 		return pdc, fmt.Errorf("error updating kubevirt CR: %v", err)
 	}
 
 	// Enable PCI Passthrough on the device by binding it to vfio-pci driver
-	err = h.attemptToEnablePassthrough(pd, pdcCopy)
+	if h.attemptEnableFn != nil {
+		err = h.attemptEnableFn(pd, pdcCopy)
+	} else {
+		err = h.attemptToEnablePassthrough(pd, pdcCopy)
+	}
 	if err != nil {
 		return pdc, err
 	}
@@ -414,15 +470,25 @@ func reconcileKubevirtCR(kvObj *kubevirtv1.KubeVirt, pd *v1beta1.PCIDevice) *kub
 }
 
 func (h *Handler) getPCIDeviceForClaim(pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCIDevice, error) {
-	// Get PCIDevice for the PCIDeviceClaim
-	if pdc.OwnerReferences == nil {
-		msg := fmt.Sprintf("Cannot find PCIDevice that owns %s", pdc.Name)
-		return nil, errors.New(msg)
+	if pdc == nil {
+		return nil, errors.New("PCIDeviceClaim is nil")
 	}
-	name := pdc.OwnerReferences[0].Name
+	name := ""
+	for _, owner := range pdc.OwnerReferences {
+		if (owner.Kind == "" || owner.Kind == "PCIDevice") && owner.Name != "" {
+			name = owner.Name
+			break
+		}
+	}
+	if name == "" && pdc.Spec.Address != "" && pdc.Spec.NodeName != "" {
+		name = v1beta1.PCIDeviceNameForHostname(pdc.Spec.Address, pdc.Spec.NodeName)
+	}
+	if name == "" {
+		return nil, fmt.Errorf("cannot find PCIDevice that owns %s", pdc.Name)
+	}
 	pd, err := h.pdClient.Get(name, metav1.GetOptions{})
 	if err != nil {
-		logrus.Errorf("error getting claim's device: %s", err)
+		logrus.Errorf("error getting claim's device %s: %v", name, err)
 		return nil, err
 	}
 	return pd, nil
@@ -431,6 +497,9 @@ func (h *Handler) getPCIDeviceForClaim(pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PC
 func (h *Handler) startDevicePlugin(dp *deviceplugins.PCIDevicePlugin) error {
 	if dp == nil || dp.Started() {
 		return nil
+	}
+	if h.startPluginFn != nil {
+		return h.startPluginFn(dp)
 	}
 	dp.StartAsync(h.ctx)
 	return nil
@@ -464,48 +533,92 @@ func (h *Handler) attemptToEnablePassthrough(pd *v1beta1.PCIDevice, pdc *v1beta1
 	return nil
 }
 
-func (h *Handler) unbindOrphanedPCIDevices() error {
-	pdcs, err := h.pdcClient.List(metav1.ListOptions{})
-	if err != nil {
-		return err
-	}
+// UnbindOrphanedPCIDevices runs after the first PCIDevice sync, skipping devices that failed sync,
+// and re-checking claim cache ownership under each resource's lock before unbinding from vfio-pci.
+func (h *Handler) UnbindOrphanedPCIDevices(failedAddrs map[string]bool) {
 	pds, err := h.pdClient.List(metav1.ListOptions{})
 	if err != nil {
-		return err
+		logrus.Warnf("orphan cleanup skipped: failed listing PCIDevices on %s: %v", h.nodeName, err)
+		return
 	}
-	orphanedPCIDevices, err := getOrphanedPCIDevices(pdcs, pds, h.nodeName)
+	pdcs, err := h.pdcClient.Cache().List(labels.Everything())
 	if err != nil {
-		return err
+		logrus.Warnf("orphan cleanup skipped: failed listing cached PCIDeviceClaims on %s: %v", h.nodeName, err)
+		return
 	}
-	for _, pd := range orphanedPCIDevices.Items {
-		if err := unbindDeviceFromDriver(pd.Status.Address, vfioPCIDriver); err != nil {
-			return err
+
+	unbindFn := h.unbindDriverFn
+	if unbindFn == nil {
+		unbindFn = unbindDeviceFromDriver
+	}
+
+	for i := range pds.Items {
+		pd := pds.Items[i]
+		if pd.Status.NodeName != h.nodeName || pd.Status.KernelDriverInUse != vfioPCIDriver {
+			continue
 		}
+		if failedAddrs[pd.Status.Address] {
+			logrus.Warnf("orphan cleanup skipping %s (%s): failed initial PCIDevice sync", pd.Name, pd.Status.Address)
+			continue
+		}
+		if pciDeviceIsClaimedSlice(&pd, pdcs, h.nodeName) {
+			continue
+		}
+
+		resLock := h.getResourceLock(pd.Status.ResourceName)
+		resLock.Lock()
+		latestPDCs, cacheErr := h.pdcClient.Cache().List(labels.Everything())
+		if cacheErr != nil {
+			logrus.Warnf("orphan cleanup skipping %s (%s): failed re-checking claim cache: %v", pd.Name, pd.Status.Address, cacheErr)
+			resLock.Unlock()
+			continue
+		}
+		if !pciDeviceIsClaimedSlice(&pd, latestPDCs, h.nodeName) {
+			if unbindErr := unbindFn(pd.Status.Address, vfioPCIDriver); unbindErr != nil {
+				logrus.Warnf("orphan cleanup failed unbinding %s (%s) from %s: %v", pd.Name, pd.Status.Address, vfioPCIDriver, unbindErr)
+			}
+		}
+		resLock.Unlock()
 	}
-	return nil
 }
 
-// OnDeviceChange will watch the PCIDevice objects and trigger a reconcile of related PCIDeviceClaims if the underlying PCIDevice objects has a change.
-// this can happen at reboot when device driver is updated to reflect in use device driver
+// OnDeviceChange watches local PCIDevice updates and enqueues matching PCIDeviceClaims when the
+// driver is not vfio-pci, the device is not claimed in its plugin, or its IOMMU group drifted.
 func (h *Handler) OnDeviceChange(_ string, _ string, obj runtime.Object) ([]relatedresource.Key, error) {
-	if pd, ok := obj.(*v1beta1.PCIDevice); ok {
-		if pd.Status.NodeName == h.nodeName && pd.Status.KernelDriverInUse != vfioPCIDriver {
-			pdcList, err := h.pdcClient.List(metav1.ListOptions{LabelSelector: fmt.Sprintf("nodename=%s", h.nodeName)})
-			if err != nil {
-				return nil, fmt.Errorf("error listing PCIDeviceClaims during device watch: %v", err)
-			}
-			var rr []relatedresource.Key
-			for _, v := range pdcList.Items {
-				for _, owner := range v.GetOwnerReferences() {
-					if owner.Kind == pd.Kind && owner.APIVersion == pd.APIVersion && owner.Name == pd.Name {
-						rr = append(rr, relatedresource.NewKey(v.Namespace, v.Name))
-					}
-				}
-			}
-			return rr, nil
-		}
+	pd, ok := obj.(*v1beta1.PCIDevice)
+	if !ok || pd == nil || pd.Status.NodeName != h.nodeName {
+		return nil, nil
 	}
 
+	pdcList, err := h.pdcClient.Cache().List(labels.Everything())
+	if err != nil {
+		return nil, fmt.Errorf("error listing PCIDeviceClaims from cache during device watch: %v", err)
+	}
+
+	var matched []relatedresource.Key
+	for _, v := range pdcList {
+		if v == nil || v.Spec.NodeName != h.nodeName {
+			continue
+		}
+		if claimMatchesDevice(v, pd) {
+			matched = append(matched, relatedresource.NewKey(v.Namespace, v.Name))
+		}
+	}
+	if len(matched) == 0 {
+		return nil, nil
+	}
+
+	h.lock.Lock()
+	dp := deviceplugins.Find(pd.Status.ResourceName, h.devicePlugins)
+	h.lock.Unlock()
+
+	cachedGroup, claimed := "", false
+	if dp != nil {
+		cachedGroup, claimed = dp.GetCachedIOMMUGroup(pd.Status.Address)
+	}
+	if pd.Status.KernelDriverInUse != vfioPCIDriver || !claimed || cachedGroup != pd.Status.IOMMUGroup {
+		return matched, nil
+	}
 	return nil, nil
 }
 

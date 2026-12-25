@@ -42,6 +42,9 @@ func pciDeviceByResourceName(obj *v1beta1.PCIDevice) ([]string, error) {
 // iommuGroupByNodeName will index the pcidevices by nodename and iommugroup, this will be unique across the cluster
 // and can be used to easily query all pcidevices with the same nodename + iommu group combination
 func iommuGroupByNodeName(obj *v1beta1.PCIDevice) ([]string, error) {
+	if obj.Status.IOMMUGroup == "" {
+		return nil, nil
+	}
 	return []string{fmt.Sprintf("%s-%s", obj.Status.NodeName, obj.Status.IOMMUGroup)}, nil
 }
 
