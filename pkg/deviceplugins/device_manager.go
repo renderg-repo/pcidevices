@@ -20,6 +20,7 @@ package deviceplugins
  */
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -27,28 +28,38 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/sirupsen/logrus"
-	"golang.org/x/net/context"
 	"google.golang.org/grpc"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
-	"kubevirt.io/client-go/log"
 	"kubevirt.io/kubevirt/pkg/util"
 )
 
-var _ pluginapi.DevicePluginServer = (*PCIDevicePlugin)(nil)
+var _ pluginapi.DevicePluginServer = (*epochDevicePluginServer)(nil)
 
 const (
-	vfioDevicePath    = "/dev/vfio/"
-	vfioMount         = "/dev/vfio/vfio"
-	pciBasePath       = "/sys/bus/pci/devices"
-	connectionTimeout = 120 * time.Second // Google gRPC default timeout
-	PCIResourcePrefix = "PCI_RESOURCE"
+	vfioDevicePath             = "/dev/vfio/"
+	vfioMount                  = "/dev/vfio/vfio"
+	pciBasePath                = "/sys/bus/pci/devices"
+	vfioDriverName             = "vfio-pci"
+	connectionTimeout          = 120 * time.Second
+	registerTimeout            = 30 * time.Second
+	deregisterGraceTimeout     = 1 * time.Second
+	defaultHealthCheckInterval = 15 * time.Second
+	PCIResourcePrefix          = "PCI_RESOURCE"
 )
+
+var defaultBackoffTime = []time.Duration{
+	1 * time.Second,
+	2 * time.Second,
+	5 * time.Second,
+	10 * time.Second,
+}
 
 type PCIDevice struct {
 	pciID      string
@@ -58,367 +69,182 @@ type PCIDevice struct {
 	numaNode   int
 }
 
-type PCIDevicePlugin struct {
-	pcidevs       []*PCIDevice
-	devs          []*pluginapi.Device
-	server        *grpc.Server
-	socketPath    string
-	stop          <-chan struct{}
-	health        chan deviceHealth
-	devicePath    string
-	resourceName  string
-	done          chan struct{}
-	deviceRoot    string
-	iommuToPCIMap map[string]string
-	initialized   bool
-	lock          *sync.Mutex
-	deregistered  chan struct{}
-	starter       *DeviceStarter
-	ctx           context.Context
+type managedDevice struct {
+	pciAddress string
+	iommuGroup string
+	driver     string
+	numaNode   int
+	health     string
+	claimed    bool
+	claimGen   uint64
 }
 
+// DeviceStarter is retained for compatibility with vgpu_device_manager.go.
 type DeviceStarter struct {
 	started  bool
 	stopChan chan struct{}
 	backoff  []time.Duration
 }
 
-func (dp *PCIDevicePlugin) GetPCIDevices() []*PCIDevice {
-	return dp.pcidevs
+type PCIDevicePlugin struct {
+	resourceName        string
+	socketPath          string
+	kubeletSocket       string
+	devicePath          string
+	deviceRoot          string
+	pciBasePath         string
+	healthCheckInterval time.Duration
+	backoff             []time.Duration
+	handler             DeviceHandler
+	newWatcherFn        func() (*fsnotify.Watcher, error)
+
+	lock           sync.Mutex
+	devices        map[string]*managedDevice
+	subscribers    map[uint64]chan struct{}
+	nextSubID      uint64
+	initialized    bool
+	started        bool
+	runCancel      context.CancelFunc
+	stopOnce       sync.Once
+	stopped        chan struct{}
+	supervisorDone chan struct{}
+	ctx            context.Context
 }
 
-// Not adding more data to the struct, it's big enough already
-func (dp *PCIDevicePlugin) GetCount() int {
-	var count int
-	for _, dev := range dp.devs {
-		if dev.Health == pluginapi.Healthy {
-			count++
-		}
-	}
-	return count
+type epochDevicePluginServer struct {
+	dp       *PCIDevicePlugin
+	epochCtx context.Context
+	mu       sync.Mutex
+	closing  bool
+	streamWG sync.WaitGroup
 }
 
 func (d *PCIDevice) GetID() string {
 	return d.pciID
 }
 
+// NewPCIDevicePlugin creates a PCIDevicePlugin using the active DeviceHandler and default host root.
 func NewPCIDevicePlugin(ctx context.Context, pciDevices []*PCIDevice, resourceName string) *PCIDevicePlugin {
-	serverSock := SocketPath(strings.Replace(resourceName, "/", "-", -1))
-	iommuToPCIMap := make(map[string]string)
-
-	initHandler()
-
-	devs := constructDPIdevices(pciDevices, iommuToPCIMap)
-	dpi := &PCIDevicePlugin{
-		pcidevs:       pciDevices,
-		devs:          devs,
-		socketPath:    serverSock,
-		resourceName:  resourceName,
-		devicePath:    vfioDevicePath,
-		deviceRoot:    util.HostRootMount,
-		iommuToPCIMap: iommuToPCIMap,
-		health:        make(chan deviceHealth),
-		initialized:   false,
-		lock:          &sync.Mutex{},
-		starter: &DeviceStarter{
-			started:  false,
-			stopChan: make(chan struct{}),
-			backoff:  defaultBackoffTime,
-		},
-		ctx: ctx,
-	}
-	return dpi
+	return newPCIDevicePluginWithHandler(ctx, pciDevices, resourceName, getHandler())
 }
 
-func constructDPIdevices(pciDevices []*PCIDevice, iommuToPCIMap map[string]string) (devs []*pluginapi.Device) {
-	for _, pciDevice := range pciDevices {
-		iommuToPCIMap[pciDevice.pciAddress] = pciDevice.iommuGroup
-		dpiDev := &pluginapi.Device{
-			ID:     string(pciDevice.pciID),
-			Health: pluginapi.Unhealthy,
-		}
-		if pciDevice.numaNode >= 0 {
-			numaInfo := &pluginapi.NUMANode{
-				ID: int64(pciDevice.numaNode),
-			}
-			dpiDev.Topology = &pluginapi.TopologyInfo{
-				Nodes: []*pluginapi.NUMANode{numaInfo},
-			}
-		}
-		devs = append(devs, dpiDev)
+func newPCIDevicePluginWithHandler(
+	ctx context.Context,
+	pciDevices []*PCIDevice,
+	resourceName string,
+	handler DeviceHandler,
+) *PCIDevicePlugin {
+	if handler == nil {
+		handler = defaultDeviceHandler
 	}
-	return
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	serverSock := SocketPath(strings.ReplaceAll(resourceName, "/", "-"))
+	devices := make(map[string]*managedDevice, len(pciDevices))
+	for _, dev := range pciDevices {
+		if dev == nil || dev.pciAddress == "" {
+			continue
+		}
+		devices[dev.pciAddress] = &managedDevice{
+			pciAddress: dev.pciAddress,
+			iommuGroup: dev.iommuGroup,
+			driver:     dev.driver,
+			numaNode:   dev.numaNode,
+			health:     pluginapi.Unhealthy,
+			claimed:    true,
+			claimGen:   1,
+		}
+	}
+
+	return &PCIDevicePlugin{
+		resourceName:        resourceName,
+		socketPath:          serverSock,
+		kubeletSocket:       pluginapi.KubeletSocket,
+		devicePath:          vfioDevicePath,
+		deviceRoot:          resolveDefaultDeviceRoot(),
+		pciBasePath:         pciBasePath,
+		healthCheckInterval: defaultHealthCheckInterval,
+		backoff:             defaultBackoffTime,
+		handler:             handler,
+		newWatcherFn:        fsnotify.NewWatcher,
+		devices:             devices,
+		subscribers:         make(map[uint64]chan struct{}),
+		stopped:             make(chan struct{}),
+		supervisorDone:      make(chan struct{}),
+		ctx:                 ctx,
+	}
 }
 
-var defaultBackoffTime = []time.Duration{1 * time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second}
+// GetPCIDevices returns a deterministic copy of managed devices.
+func (dp *PCIDevicePlugin) GetPCIDevices() []*PCIDevice {
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
 
-// Set Started is used after a call to Start. It's purpose is to set the private starter properly
-func (dp *PCIDevicePlugin) SetStarted(stop chan struct{}) {
-	c := dp.starter
-	c.stopChan = stop
-	c.started = true
-	logrus.Infof("Started DevicePlugin: %s", dp.resourceName)
+	addrs := make([]string, 0, len(dp.devices))
+	for addr := range dp.devices {
+		addrs = append(addrs, addr)
+	}
+	sort.Strings(addrs)
+
+	out := make([]*PCIDevice, 0, len(addrs))
+	for _, addr := range addrs {
+		d := dp.devices[addr]
+		out = append(out, &PCIDevice{
+			pciID:      d.pciAddress,
+			driver:     d.driver,
+			pciAddress: d.pciAddress,
+			iommuGroup: d.iommuGroup,
+			numaNode:   d.numaNode,
+		})
+	}
+	return out
+}
+
+// ActiveClaimCount returns the number of currently claimed devices regardless of health.
+func (dp *PCIDevicePlugin) ActiveClaimCount() int {
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
+
+	count := 0
+	for _, d := range dp.devices {
+		if d.claimed {
+			count++
+		}
+	}
+	return count
+}
+
+// GetCount returns the number of currently claimed and healthy devices.
+func (dp *PCIDevicePlugin) GetCount() int {
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
+
+	count := 0
+	for _, d := range dp.devices {
+		if d.claimed && d.health == pluginapi.Healthy {
+			count++
+		}
+	}
+	return count
+}
+
+// GetCachedIOMMUGroup returns the plugin's cached IOMMU group and claim state for pciAddr.
+func (dp *PCIDevicePlugin) GetCachedIOMMUGroup(pciAddr string) (string, bool) {
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
+
+	d, ok := dp.devices[pciAddr]
+	if !ok {
+		return "", false
+	}
+	return d.iommuGroup, d.claimed
 }
 
 func (dp *PCIDevicePlugin) Started() bool {
-	return dp.starter.started
-}
-
-func (dp *PCIDevicePlugin) Stop() error {
-	return dp.stopDevicePlugin()
-}
-
-// Start starts the device plugin
-func (dp *PCIDevicePlugin) Start(stop <-chan struct{}) (err error) {
-	logger := log.DefaultLogger()
-	dp.stop = stop
-	dp.done = make(chan struct{})
-	dp.deregistered = make(chan struct{})
-
-	err = dp.cleanup()
-	if err != nil {
-		return err
-	}
-
-	sock, err := net.Listen("unix", dp.socketPath)
-	if err != nil {
-		return fmt.Errorf("error creating GRPC server socket: %v", err)
-	}
-
-	dp.server = grpc.NewServer([]grpc.ServerOption{}...)
-
-	pluginapi.RegisterDevicePluginServer(dp.server, dp)
-
-	errChan := make(chan error, 1)
-
-	go func() {
-		errChan <- dp.server.Serve(sock)
-	}()
-
-	err = waitForGRPCServer(dp.ctx, dp.socketPath, connectionTimeout)
-	if err != nil {
-		return fmt.Errorf("error starting the GRPC server: %v", err)
-	}
-
-	err = dp.register()
-	if err != nil {
-		return fmt.Errorf("error registering with device plugin manager: %v", err)
-	}
-
-	dp.setInitialized(true)
-	logger.Infof("Initialized DevicePlugin: %s", dp.resourceName)
-	dp.starter.started = true
-	err = <-errChan
-
-	return err
-}
-
-func (dp *PCIDevicePlugin) ListAndWatch(_ *pluginapi.Empty, s pluginapi.DevicePlugin_ListAndWatchServer) error {
-
-	errChan := make(chan error, 1)
-	go func() {
-		errChan <- dp.healthCheck()
-	}()
-
-	emptyList := []*pluginapi.Device{}
-	err := s.Send(&pluginapi.ListAndWatchResponse{Devices: dp.devs})
-	if err != nil {
-		return err
-	}
-	done := false
-	for {
-		select {
-		case devHealth := <-dp.health:
-			for _, dev := range dp.devs {
-				if devHealth.DevID == dev.ID {
-					dev.Health = devHealth.Health
-				}
-			}
-			if err := s.Send(&pluginapi.ListAndWatchResponse{Devices: dp.devs}); err != nil {
-				return err
-			}
-			logrus.Debugf("Sending ListAndWatchResponse for device with dpi.devs = %v", dp.devs)
-		case <-dp.stop:
-			done = true
-		case <-dp.done:
-			done = true
-		}
-		if done {
-			break
-		}
-	}
-	// Send empty list to increase the chance that the kubelet acts fast on stopped device plugins
-	// There exists no explicit way to deregister devices
-	if err := s.Send(&pluginapi.ListAndWatchResponse{Devices: emptyList}); err != nil {
-		log.DefaultLogger().Reason(err).Infof("%s device plugin failed to deregister: %s", dp.resourceName, err)
-	}
-	close(dp.deregistered)
-	return <-errChan
-}
-
-func (dp *PCIDevicePlugin) Allocate(_ context.Context, r *pluginapi.AllocateRequest) (*pluginapi.AllocateResponse, error) {
-	logrus.Debugf("Allocate request %s", r.String())
-	resourceNameEnvVar := util.ResourceNameToEnvVar(PCIResourcePrefix, dp.resourceName)
-	allocatedDevices := []string{}
-	resp := new(pluginapi.AllocateResponse)
-	containerResponse := new(pluginapi.ContainerAllocateResponse)
-
-	for _, request := range r.ContainerRequests {
-		deviceSpecs := make([]*pluginapi.DeviceSpec, 0)
-		for _, devID := range request.DevicesIDs {
-			// translate device's iommu group to its pci address
-			logrus.Debugf("looking up deviceID %s in map %v", devID, dp.iommuToPCIMap)
-			iommuGroup, exist := dp.iommuToPCIMap[devID] // not finding device ids
-			if exist {
-				allocatedDevices = append(allocatedDevices, devID)
-				deviceSpecs = append(deviceSpecs, formatVFIODeviceSpecs(iommuGroup)...)
-			} else {
-				continue // break execution of loop as we are not handling this device
-			}
-		}
-		containerResponse.Devices = deviceSpecs
-		envVar := make(map[string]string)
-		envVar[resourceNameEnvVar] = strings.Join(allocatedDevices, ",")
-
-		containerResponse.Envs = envVar
-		resp.ContainerResponses = append(resp.ContainerResponses, containerResponse)
-	}
-	logrus.Debugf("Allocate response %v", resp)
-	return resp, nil
-}
-
-// The plugin returns the devices that are explicitly requested by the container first, followed by
-// the rest of the available devices.  The order of the explicitly requested devices is preserved,
-// and the rest of the available devices are sorted by their device IDs (IOMMU groups).
-// This helps ensure that devices in the same IOMMU group are allocated to the same container.
-func (dp *PCIDevicePlugin) GetPreferredAllocation(_ context.Context, req *pluginapi.PreferredAllocationRequest) (*pluginapi.PreferredAllocationResponse, error) {
-	logrus.Debugf("GetPreferredAllocation request %s", req.String())
-	res := &pluginapi.PreferredAllocationResponse{}
-
-	for _, containerRequest := range req.ContainerRequests {
-		deviceIDs := make([]string, 0, containerRequest.AllocationSize)
-
-		// Sort the device IDs to ensure that the order is deterministic
-		sort.Strings(containerRequest.MustIncludeDeviceIDs)
-		sort.Strings(containerRequest.AvailableDeviceIDs)
-
-		// First, try to allocate the devices that are explicitly requested
-		for _, deviceID := range containerRequest.MustIncludeDeviceIDs {
-			if len(deviceIDs) >= int(containerRequest.AllocationSize) {
-				break
-			}
-
-			deviceIDs = append(deviceIDs, deviceID)
-		}
-
-		// If there are not enough explicitly requested devices, allocate the rest
-		for _, deviceID := range containerRequest.AvailableDeviceIDs {
-			if len(deviceIDs) >= int(containerRequest.AllocationSize) {
-				break
-			}
-
-			for _, existing := range deviceIDs {
-				if existing == deviceID {
-					continue
-				}
-			}
-
-			deviceIDs = append(deviceIDs, deviceID)
-		}
-
-		res.ContainerResponses = append(res.ContainerResponses, &pluginapi.ContainerPreferredAllocationResponse{DeviceIDs: deviceIDs})
-	}
-
-	logrus.Debugf("GetPreferredAllocation response %s", res.String())
-	return res, nil
-}
-
-func (dp *PCIDevicePlugin) healthCheck() error {
-	logger := log.DefaultLogger()
-	monitoredDevices := make(map[string]string)
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		return fmt.Errorf("failed to creating a fsnotify watcher: %v", err)
-	}
-	defer watcher.Close()
-
-	// This way we don't have to mount /dev from the node
-	devicePath := filepath.Join(dp.deviceRoot, dp.devicePath)
-
-	// Start watching the files before we check for their existence to avoid races
-	dirName := filepath.Dir(devicePath)
-	err = watcher.Add(dirName)
-	if err != nil {
-		return fmt.Errorf("failed to add the device root path to the watcher: %v", err)
-	}
-
-	_, err = os.Stat(devicePath)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("could not stat the device: %v", err)
-		}
-	}
-
-	// probe all devices
-	for _, dev := range dp.devs {
-		// get iommuGroup from PCI Addr
-		for pciAddr, iommuGroup := range dp.iommuToPCIMap {
-			if pciAddr == dev.ID {
-				vfioDevice := filepath.Join(devicePath, iommuGroup)
-				err = watcher.Add(vfioDevice)
-				if err != nil {
-					return fmt.Errorf("failed to add the device %s to the watcher: %v", vfioDevice, err)
-				}
-				monitoredDevices[dev.ID] = vfioDevice
-			}
-		}
-	}
-
-	dirName = filepath.Dir(dp.socketPath)
-	err = watcher.Add(dirName)
-
-	if err != nil {
-		return fmt.Errorf("failed to add the device-plugin kubelet path to the watcher: %v", err)
-	}
-	_, err = os.Stat(dp.socketPath)
-	if err != nil {
-		return fmt.Errorf("failed to stat the device-plugin socket: %v", err)
-	}
-
-	err = watcher.Add(dp.socketPath)
-	if err != nil {
-		return fmt.Errorf("failed to watch device-plugin socket: %v", err)
-	}
-
-	for {
-		select {
-		case <-dp.stop:
-			return nil
-		case err := <-watcher.Errors:
-			logger.Reason(err).Errorf("error watching devices and device plugin directory")
-		case event := <-watcher.Events:
-			logger.V(4).Infof("health Event: %v", event)
-			if monDevID, exist := monitoredDevices[event.Name]; exist {
-				// Health in this case is if the device path actually exists
-				if event.Op == fsnotify.Create {
-					logger.Infof("monitored device %s appeared", dp.resourceName)
-					dp.health <- deviceHealth{
-						DevID:  monDevID,
-						Health: pluginapi.Healthy,
-					}
-				} else if (event.Op == fsnotify.Remove) || (event.Op == fsnotify.Rename) {
-					logger.Infof("monitored device %s disappeared", dp.resourceName)
-					dp.health <- deviceHealth{
-						DevID:  monDevID,
-						Health: pluginapi.Unhealthy,
-					}
-				}
-			} else if event.Name == dp.socketPath && event.Op == fsnotify.Remove {
-				logger.Infof("device socket file for device %s was removed, kubelet probably restarted.", dp.resourceName)
-				return nil
-			}
-		}
-	}
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
+	return dp.started
 }
 
 func (dp *PCIDevicePlugin) GetDevicePath() string {
@@ -427,70 +253,6 @@ func (dp *PCIDevicePlugin) GetDevicePath() string {
 
 func (dp *PCIDevicePlugin) GetDeviceName() string {
 	return dp.resourceName
-}
-
-// Stop stops the gRPC server
-func (dp *PCIDevicePlugin) stopDevicePlugin() error {
-	defer func() {
-		if !IsChanClosed(dp.done) {
-			close(dp.done)
-		}
-	}()
-
-	// Give the device plugin one second to properly deregister
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
-	select {
-	case <-dp.deregistered:
-	case <-ticker.C:
-	}
-
-	dp.server.Stop()
-	dp.setInitialized(false)
-	return dp.cleanup()
-}
-
-// Register the device plugin for the given resourceName with Kubelet.
-func (dp *PCIDevicePlugin) register() error {
-	conn, err := gRPCConnect(dp.ctx, pluginapi.KubeletSocket, connectionTimeout)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-
-	client := pluginapi.NewRegistrationClient(conn)
-	reqt := &pluginapi.RegisterRequest{
-		Version:      pluginapi.Version,
-		Endpoint:     path.Base(dp.socketPath),
-		ResourceName: dp.resourceName,
-	}
-
-	_, err = client.Register(context.Background(), reqt)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func (dp *PCIDevicePlugin) cleanup() error {
-	if err := os.Remove(dp.socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-
-	return nil
-}
-
-func (dp *PCIDevicePlugin) GetDevicePluginOptions(_ context.Context, _ *pluginapi.Empty) (*pluginapi.DevicePluginOptions, error) {
-	options := &pluginapi.DevicePluginOptions{
-		PreStartRequired:                false,
-		GetPreferredAllocationAvailable: true,
-	}
-	return options, nil
-}
-
-func (dp *PCIDevicePlugin) PreStartContainer(_ context.Context, _ *pluginapi.PreStartContainerRequest) (*pluginapi.PreStartContainerResponse, error) {
-	res := &pluginapi.PreStartContainerResponse{}
-	return res, nil
 }
 
 func (dp *PCIDevicePlugin) GetInitialized() bool {
@@ -503,4 +265,881 @@ func (dp *PCIDevicePlugin) setInitialized(initialized bool) {
 	dp.lock.Lock()
 	dp.initialized = initialized
 	dp.lock.Unlock()
+}
+
+func (dp *PCIDevicePlugin) subscribe() (uint64, chan struct{}) {
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
+	dp.nextSubID++
+	id := dp.nextSubID
+	ch := make(chan struct{}, 1)
+	dp.subscribers[id] = ch
+	return id, ch
+}
+
+func (dp *PCIDevicePlugin) unsubscribe(id uint64) {
+	dp.lock.Lock()
+	delete(dp.subscribers, id)
+	dp.lock.Unlock()
+}
+
+func (dp *PCIDevicePlugin) notifyUpdateLocked() {
+	for _, ch := range dp.subscribers {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (dp *PCIDevicePlugin) snapshotDevicesLocked() []*pluginapi.Device {
+	addrs := make([]string, 0, len(dp.devices))
+	for addr := range dp.devices {
+		addrs = append(addrs, addr)
+	}
+	sort.Strings(addrs)
+
+	devs := make([]*pluginapi.Device, 0, len(addrs))
+	for _, addr := range addrs {
+		d := dp.devices[addr]
+		dev := &pluginapi.Device{
+			ID:     d.pciAddress,
+			Health: d.health,
+		}
+		if d.numaNode >= 0 {
+			dev.Topology = &pluginapi.TopologyInfo{
+				Nodes: []*pluginapi.NUMANode{{ID: int64(d.numaNode)}},
+			}
+		}
+		devs = append(devs, dev)
+	}
+	return devs
+}
+
+// probeLiveVFIO checks live sysfs iommu_group, vfio-pci binding, and host /dev/vfio char devices outside dp.lock.
+func (dp *PCIDevicePlugin) probeLiveVFIO(pciAddress string) (string, bool, string) {
+	h := dp.handler
+	if h == nil {
+		h = getHandler()
+	}
+	liveGroup, err := h.GetDeviceIOMMUGroup(dp.pciBasePath, pciAddress)
+	liveGroup = strings.TrimSpace(liveGroup)
+	if err != nil || liveGroup == "" {
+		return "", false, "missing iommu_group"
+	}
+	drv, err := h.GetDeviceDriver(dp.pciBasePath, pciAddress)
+	if err != nil || drv != vfioDriverName {
+		return liveGroup, false, fmt.Sprintf("driver not %s (got %q)", vfioDriverName, drv)
+	}
+	vfioControlPath := filepath.Join(dp.deviceRoot, vfioMount)
+	if !h.CharDeviceExists(vfioControlPath) {
+		return liveGroup, false, fmt.Sprintf("missing char device %s", vfioControlPath)
+	}
+	vfioGroupPath := filepath.Join(dp.deviceRoot, dp.devicePath, liveGroup)
+	if !h.CharDeviceExists(vfioGroupPath) {
+		return liveGroup, false, fmt.Sprintf("missing char device %s", vfioGroupPath)
+	}
+	return liveGroup, true, ""
+}
+
+func (dp *PCIDevicePlugin) prepareSupervisor(parentCtx context.Context) (context.Context, context.CancelFunc, bool) {
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
+
+	if dp.started {
+		return nil, nil, false
+	}
+	if IsChanClosed(dp.stopped) {
+		dp.started = true
+		close(dp.supervisorDone)
+		return nil, nil, false
+	}
+	if parentCtx == nil {
+		parentCtx = dp.ctx
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	runCtx, runCancel := context.WithCancel(parentCtx)
+	dp.runCancel = runCancel
+	dp.started = true
+	return runCtx, runCancel, true
+}
+
+// Start runs the single lifecycle supervisor synchronously until Stop() or parentCtx cancellation.
+func (dp *PCIDevicePlugin) Start(parentCtx context.Context) error {
+	runCtx, runCancel, ok := dp.prepareSupervisor(parentCtx)
+	if !ok {
+		return nil
+	}
+	dp.runSupervisor(runCtx, runCancel)
+	return nil
+}
+
+// StartAsync marks the plugin started synchronously and launches the supervisor goroutine.
+func (dp *PCIDevicePlugin) StartAsync(parentCtx context.Context) {
+	runCtx, runCancel, ok := dp.prepareSupervisor(parentCtx)
+	if !ok {
+		return
+	}
+	go dp.runSupervisor(runCtx, runCancel)
+}
+
+// Stop is idempotent, nil-safe, and waits for full supervisor shutdown and socket cleanup.
+func (dp *PCIDevicePlugin) Stop() error {
+	if dp == nil {
+		return nil
+	}
+	dp.lock.Lock()
+	dp.stopOnce.Do(func() {
+		close(dp.stopped)
+	})
+	cancel := dp.runCancel
+	wasStarted := dp.started
+	dp.lock.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if wasStarted {
+		<-dp.supervisorDone
+	}
+	return nil
+}
+
+func (dp *PCIDevicePlugin) runSupervisor(runCtx context.Context, runCancel context.CancelFunc) {
+	defer func() {
+		runCancel()
+		dp.setInitialized(false)
+		close(dp.supervisorDone)
+	}()
+
+	backoffIdx := 0
+	sleepBackoff := func() bool {
+		bo := dp.backoff
+		if len(bo) == 0 {
+			bo = defaultBackoffTime
+		}
+		d := bo[backoffIdx]
+		if backoffIdx < len(bo)-1 {
+			backoffIdx++
+		}
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			return true
+		case <-dp.stopped:
+			return false
+		case <-runCtx.Done():
+			return false
+		}
+	}
+
+	for {
+		if IsChanClosed(dp.stopped) || runCtx.Err() != nil {
+			return
+		}
+
+		epochCtx, epochCancel := context.WithCancel(runCtx)
+		socketRemovedCh := make(chan struct{}, 1)
+
+		if err := dp.cleanupStaleSocket(); err != nil {
+			logrus.Errorf("device plugin %s failed to clean stale socket %s: %v", dp.resourceName, dp.socketPath, err)
+			epochCancel()
+			if !sleepBackoff() {
+				return
+			}
+			continue
+		}
+
+		sock, err := net.Listen("unix", dp.socketPath)
+		if err != nil {
+			logrus.Errorf("device plugin %s failed to listen on %s: %v", dp.resourceName, dp.socketPath, err)
+			epochCancel()
+			if !sleepBackoff() {
+				return
+			}
+			continue
+		}
+		// Prevent UnixListener.Close from bypassing our inode ownership check.
+		if ul, ok := sock.(*net.UnixListener); ok {
+			ul.SetUnlinkOnClose(false)
+		}
+		ownedSockInfo, err := os.Stat(dp.socketPath)
+		if err != nil {
+			_ = sock.Close()
+			logrus.Errorf("device plugin %s failed to stat socket %s: %v", dp.resourceName, dp.socketPath, err)
+			epochCancel()
+			if !sleepBackoff() {
+				return
+			}
+			continue
+		}
+
+		server := grpc.NewServer()
+		epochSrv := &epochDevicePluginServer{
+			dp:       dp,
+			epochCtx: epochCtx,
+		}
+		pluginapi.RegisterDevicePluginServer(server, epochSrv)
+
+		serveErrCh := make(chan error, 1)
+		serveDone := make(chan struct{})
+		go func() {
+			defer close(serveDone)
+			serveErrCh <- server.Serve(sock)
+		}()
+
+		teardownEpoch := func(stopping bool, healthDone <-chan struct{}) {
+			epochSrv.closeAdmission()
+			epochCancel()
+			if stopping {
+				wgDone := make(chan struct{})
+				go func() {
+					epochSrv.streamWG.Wait()
+					close(wgDone)
+				}()
+				gracefulDone := make(chan struct{})
+				go func() {
+					server.GracefulStop()
+					close(gracefulDone)
+				}()
+				timer := time.NewTimer(deregisterGraceTimeout)
+				select {
+				case <-gracefulDone:
+					timer.Stop()
+				case <-timer.C:
+					server.Stop()
+					<-gracefulDone
+				}
+				<-wgDone
+				if healthDone != nil {
+					<-healthDone
+				}
+			} else {
+				if healthDone != nil {
+					<-healthDone
+				}
+				server.Stop()
+				epochSrv.streamWG.Wait()
+			}
+			<-serveDone
+			dp.setInitialized(false)
+			if err := dp.cleanupOwnedSocket(ownedSockInfo); err != nil {
+				logrus.Warnf("device plugin %s failed to cleanup owned socket %s: %v", dp.resourceName, dp.socketPath, err)
+			}
+		}
+
+		if err := waitForGRPCServer(epochCtx, dp.socketPath, registerTimeout); err != nil {
+			logrus.Errorf("device plugin %s gRPC server failed readiness check: %v", dp.resourceName, err)
+			teardownEpoch(IsChanClosed(dp.stopped) || runCtx.Err() != nil, nil)
+			if !sleepBackoff() {
+				return
+			}
+			continue
+		}
+
+		if err := dp.register(epochCtx); err != nil {
+			logrus.Errorf("device plugin %s failed to register with kubelet: %v", dp.resourceName, err)
+			teardownEpoch(IsChanClosed(dp.stopped) || runCtx.Err() != nil, nil)
+			if !sleepBackoff() {
+				return
+			}
+			continue
+		}
+
+		backoffIdx = 0
+		dp.setInitialized(true)
+		logrus.Infof("Initialized DevicePlugin: %s", dp.resourceName)
+
+		healthDone := make(chan struct{})
+		go func() {
+			defer close(healthDone)
+			dp.runHealthLoop(epochCtx, ownedSockInfo, socketRemovedCh)
+		}()
+
+		select {
+		case <-socketRemovedCh:
+			logrus.Infof("device socket %s removed for %s, restarting epoch", dp.socketPath, dp.resourceName)
+			teardownEpoch(false, healthDone)
+		case serveErr := <-serveErrCh:
+			if IsChanClosed(dp.stopped) || runCtx.Err() != nil {
+				teardownEpoch(true, healthDone)
+				return
+			}
+			logrus.Errorf("device plugin %s gRPC server exited unexpectedly: %v", dp.resourceName, serveErr)
+			teardownEpoch(false, healthDone)
+			if !sleepBackoff() {
+				return
+			}
+		case <-dp.stopped:
+			teardownEpoch(true, healthDone)
+			return
+		case <-runCtx.Done():
+			teardownEpoch(true, healthDone)
+			return
+		}
+	}
+}
+
+func (dp *PCIDevicePlugin) runHealthLoop(
+	epochCtx context.Context,
+	ownedSockInfo os.FileInfo,
+	socketRemovedCh chan<- struct{},
+) {
+	signalSocketRemoved := func() {
+		select {
+		case socketRemovedCh <- struct{}{}:
+		default:
+		}
+	}
+	checkSocketExists := func() bool {
+		cur, err := os.Stat(dp.socketPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				signalSocketRemoved()
+				return false
+			}
+			return true
+		}
+		if ownedSockInfo != nil && !os.SameFile(ownedSockInfo, cur) {
+			signalSocketRemoved()
+			return false
+		}
+		return true
+	}
+
+	if !checkSocketExists() {
+		return
+	}
+	dp.reconcileDeviceHealth()
+
+	var (
+		watcher        *fsnotify.Watcher
+		watcherEvents  <-chan fsnotify.Event
+		watcherErrors  <-chan error
+		vfioDir        = filepath.Clean(filepath.Join(dp.deviceRoot, dp.devicePath))
+		vfioDirWatched bool
+	)
+
+	newWatcher := dp.newWatcherFn
+	if newWatcher == nil {
+		newWatcher = fsnotify.NewWatcher
+	}
+	w, err := newWatcher()
+	if err != nil {
+		logrus.Warnf("device plugin %s failed to create fsnotify watcher, degrading to polling: %v", dp.resourceName, err)
+	} else {
+		watcher = w
+		defer watcher.Close()
+		watcherEvents = watcher.Events
+		watcherErrors = watcher.Errors
+
+		sockDir := filepath.Dir(dp.socketPath)
+		if err := watcher.Add(sockDir); err != nil {
+			logrus.Warnf("device plugin %s failed to watch socket dir %s, relying on polling: %v", dp.resourceName, sockDir, err)
+		}
+		if err := watcher.Add(vfioDir); err == nil {
+			vfioDirWatched = true
+		}
+	}
+
+	// Re-check socket existence after arming watcher to close listen->watch race window.
+	if !checkSocketExists() {
+		return
+	}
+
+	interval := dp.healthCheckInterval
+	if interval <= 0 {
+		interval = defaultHealthCheckInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	cleanSocketPath := filepath.Clean(dp.socketPath)
+	vfioPrefix := vfioDir + string(os.PathSeparator)
+
+	for {
+		select {
+		case <-epochCtx.Done():
+			return
+		case <-dp.stopped:
+			return
+		case err, ok := <-watcherErrors:
+			if !ok {
+				watcherErrors = nil
+				continue
+			}
+			logrus.Warnf("device plugin %s fsnotify watcher error: %v", dp.resourceName, err)
+		case event, ok := <-watcherEvents:
+			if !ok {
+				watcherEvents = nil
+				continue
+			}
+			cleanEventName := filepath.Clean(event.Name)
+			if cleanEventName == cleanSocketPath && event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+				signalSocketRemoved()
+				return
+			}
+			if cleanEventName == vfioDir && event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+				vfioDirWatched = false
+			}
+			if cleanEventName == vfioDir || strings.HasPrefix(cleanEventName, vfioPrefix) {
+				dp.reconcileDeviceHealth()
+			}
+		case <-ticker.C:
+			if !checkSocketExists() {
+				return
+			}
+			if watcher != nil && !vfioDirWatched {
+				if err := watcher.Add(vfioDir); err == nil {
+					vfioDirWatched = true
+				}
+			}
+			dp.reconcileDeviceHealth()
+		}
+	}
+}
+
+func (dp *PCIDevicePlugin) reconcileDeviceHealth() {
+	type probeTarget struct {
+		addr string
+		gen  uint64
+	}
+	dp.lock.Lock()
+	targets := make([]probeTarget, 0, len(dp.devices))
+	for _, d := range dp.devices {
+		if d.claimed {
+			targets = append(targets, probeTarget{addr: d.pciAddress, gen: d.claimGen})
+		}
+	}
+	dp.lock.Unlock()
+
+	type probeOutcome struct {
+		addr      string
+		gen       uint64
+		liveGroup string
+		ready     bool
+	}
+	outcomes := make([]probeOutcome, 0, len(targets))
+	for _, t := range targets {
+		liveGroup, ready, _ := dp.probeLiveVFIO(t.addr)
+		outcomes = append(outcomes, probeOutcome{
+			addr:      t.addr,
+			gen:       t.gen,
+			liveGroup: liveGroup,
+			ready:     ready,
+		})
+	}
+
+	dp.lock.Lock()
+	changed := false
+	for _, o := range outcomes {
+		d, ok := dp.devices[o.addr]
+		if !ok || !d.claimed || d.claimGen != o.gen {
+			continue
+		}
+		newHealth := pluginapi.Unhealthy
+		if o.ready {
+			newHealth = pluginapi.Healthy
+			d.driver = vfioDriverName
+		}
+		if d.health != newHealth {
+			d.health = newHealth
+			changed = true
+		}
+		if o.liveGroup != "" && d.iommuGroup != o.liveGroup {
+			d.iommuGroup = o.liveGroup
+			changed = true
+		}
+	}
+	if changed {
+		dp.notifyUpdateLocked()
+	}
+	dp.lock.Unlock()
+}
+
+func (s *epochDevicePluginServer) closeAdmission() {
+	s.mu.Lock()
+	s.closing = true
+	s.mu.Unlock()
+}
+
+func (s *epochDevicePluginServer) GetDevicePluginOptions(
+	ctx context.Context,
+	empty *pluginapi.Empty,
+) (*pluginapi.DevicePluginOptions, error) {
+	return s.dp.GetDevicePluginOptions(ctx, empty)
+}
+
+func (s *epochDevicePluginServer) PreStartContainer(
+	ctx context.Context,
+	req *pluginapi.PreStartContainerRequest,
+) (*pluginapi.PreStartContainerResponse, error) {
+	return s.dp.PreStartContainer(ctx, req)
+}
+
+func (s *epochDevicePluginServer) Allocate(
+	ctx context.Context,
+	req *pluginapi.AllocateRequest,
+) (*pluginapi.AllocateResponse, error) {
+	return s.dp.Allocate(ctx, req)
+}
+
+func (s *epochDevicePluginServer) GetPreferredAllocation(
+	ctx context.Context,
+	req *pluginapi.PreferredAllocationRequest,
+) (*pluginapi.PreferredAllocationResponse, error) {
+	return s.dp.GetPreferredAllocation(ctx, req)
+}
+
+func (s *epochDevicePluginServer) ListAndWatch(
+	_ *pluginapi.Empty,
+	stream pluginapi.DevicePlugin_ListAndWatchServer,
+) error {
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		if IsChanClosed(s.dp.stopped) {
+			_ = stream.Send(&pluginapi.ListAndWatchResponse{Devices: []*pluginapi.Device{}})
+		}
+		return nil
+	}
+	s.streamWG.Add(1)
+	s.mu.Unlock()
+	defer s.streamWG.Done()
+
+	subID, ch := s.dp.subscribe()
+	defer s.dp.unsubscribe(subID)
+
+	sendSnapshot := func() error {
+		s.dp.lock.Lock()
+		devs := s.dp.snapshotDevicesLocked()
+		s.dp.lock.Unlock()
+		return stream.Send(&pluginapi.ListAndWatchResponse{Devices: devs})
+	}
+
+	if err := sendSnapshot(); err != nil {
+		return err
+	}
+
+	for {
+		select {
+		case <-ch:
+			if err := sendSnapshot(); err != nil {
+				return err
+			}
+		case <-stream.Context().Done():
+			return stream.Context().Err()
+		case <-s.epochCtx.Done():
+			goto done
+		case <-s.dp.stopped:
+			goto done
+		}
+	}
+
+done:
+	if IsChanClosed(s.dp.stopped) {
+		if err := stream.Send(&pluginapi.ListAndWatchResponse{Devices: []*pluginapi.Device{}}); err != nil {
+			logrus.Debugf("%s device plugin failed to deregister: %v", s.dp.resourceName, err)
+		}
+	}
+	return nil
+}
+
+// Allocate validates each requested PCI device against live sysfs/VFIO before returning /dev/vfio specs.
+func (dp *PCIDevicePlugin) Allocate(
+	_ context.Context,
+	r *pluginapi.AllocateRequest,
+) (*pluginapi.AllocateResponse, error) {
+	logrus.Debugf("Allocate request %s", r.String())
+	resourceNameEnvVar := util.ResourceNameToEnvVar(PCIResourcePrefix, dp.resourceName)
+	resp := &pluginapi.AllocateResponse{
+		ContainerResponses: make([]*pluginapi.ContainerAllocateResponse, 0, len(r.ContainerRequests)),
+	}
+
+	for _, request := range r.ContainerRequests {
+		containerResponse := &pluginapi.ContainerAllocateResponse{}
+		if len(request.DevicesIDs) == 0 {
+			resp.ContainerResponses = append(resp.ContainerResponses, containerResponse)
+			continue
+		}
+
+		allocatedDevices := make([]string, 0, len(request.DevicesIDs))
+		seenDevices := make(map[string]struct{}, len(request.DevicesIDs))
+		seenGroups := make(map[string]struct{})
+		deviceSpecs := make([]*pluginapi.DeviceSpec, 0, len(request.DevicesIDs)+1)
+
+		for _, devID := range request.DevicesIDs {
+			if _, dup := seenDevices[devID]; dup {
+				continue
+			}
+			dp.lock.Lock()
+			d, ok := dp.devices[devID]
+			if !ok || !d.claimed {
+				dp.lock.Unlock()
+				return nil, fmt.Errorf("device %s is not claimed by plugin %s", devID, dp.resourceName)
+			}
+			gen := d.claimGen
+			dp.lock.Unlock()
+
+			liveGroup, ready, reason := dp.probeLiveVFIO(devID)
+
+			dp.lock.Lock()
+			d, ok = dp.devices[devID]
+			if !ok || !d.claimed || d.claimGen != gen {
+				dp.lock.Unlock()
+				return nil, fmt.Errorf("device %s claim changed during allocation in plugin %s", devID, dp.resourceName)
+			}
+			if !ready {
+				changed := d.health != pluginapi.Unhealthy
+				d.health = pluginapi.Unhealthy
+				if liveGroup != "" && d.iommuGroup != liveGroup {
+					d.iommuGroup = liveGroup
+					changed = true
+				}
+				if changed {
+					dp.notifyUpdateLocked()
+				}
+				dp.lock.Unlock()
+				return nil, fmt.Errorf("device %s failed live VFIO verification (%s)", devID, reason)
+			}
+			changed := false
+			if d.iommuGroup != liveGroup {
+				d.iommuGroup = liveGroup
+				changed = true
+			}
+			if d.health != pluginapi.Healthy {
+				d.health = pluginapi.Healthy
+				changed = true
+			}
+			d.driver = vfioDriverName
+			if changed {
+				dp.notifyUpdateLocked()
+			}
+			dp.lock.Unlock()
+
+			seenDevices[devID] = struct{}{}
+			allocatedDevices = append(allocatedDevices, devID)
+			if len(deviceSpecs) == 0 {
+				deviceSpecs = append(deviceSpecs, &pluginapi.DeviceSpec{
+					HostPath:      vfioMount,
+					ContainerPath: vfioMount,
+					Permissions:   "mrw",
+				})
+			}
+			if _, exists := seenGroups[liveGroup]; !exists {
+				seenGroups[liveGroup] = struct{}{}
+				vfioGroupPath := filepath.Join(dp.devicePath, liveGroup)
+				deviceSpecs = append(deviceSpecs, &pluginapi.DeviceSpec{
+					HostPath:      vfioGroupPath,
+					ContainerPath: vfioGroupPath,
+					Permissions:   "mrw",
+				})
+			}
+		}
+
+		containerResponse.Devices = deviceSpecs
+		containerResponse.Envs = map[string]string{
+			resourceNameEnvVar: strings.Join(allocatedDevices, ","),
+		}
+		resp.ContainerResponses = append(resp.ContainerResponses, containerResponse)
+	}
+
+	logrus.Debugf("Allocate response %v", resp)
+	return resp, nil
+}
+
+// GetPreferredAllocation validates claimed membership, deduplicates inputs, and clusters by IOMMU group.
+func (dp *PCIDevicePlugin) GetPreferredAllocation(
+	_ context.Context,
+	req *pluginapi.PreferredAllocationRequest,
+) (*pluginapi.PreferredAllocationResponse, error) {
+	logrus.Debugf("GetPreferredAllocation request %s", req.String())
+
+	dp.lock.Lock()
+	claimedGroups := make(map[string]string, len(dp.devices))
+	for addr, d := range dp.devices {
+		if d.claimed {
+			claimedGroups[addr] = d.iommuGroup
+		}
+	}
+	dp.lock.Unlock()
+
+	res := &pluginapi.PreferredAllocationResponse{
+		ContainerResponses: make([]*pluginapi.ContainerPreferredAllocationResponse, 0, len(req.ContainerRequests)),
+	}
+
+	for _, containerRequest := range req.ContainerRequests {
+		size := int(containerRequest.AllocationSize)
+		if size < 0 {
+			return nil, fmt.Errorf("invalid allocation size %d", size)
+		}
+
+		availSet := make(map[string]struct{}, len(containerRequest.AvailableDeviceIDs))
+		uniqueAvail := make([]string, 0, len(containerRequest.AvailableDeviceIDs))
+		for _, id := range containerRequest.AvailableDeviceIDs {
+			if _, ok := claimedGroups[id]; !ok {
+				return nil, fmt.Errorf("available device %s is not claimed by plugin %s", id, dp.resourceName)
+			}
+			if _, dup := availSet[id]; !dup {
+				availSet[id] = struct{}{}
+				uniqueAvail = append(uniqueAvail, id)
+			}
+		}
+
+		mustSet := make(map[string]struct{}, len(containerRequest.MustIncludeDeviceIDs))
+		uniqueMust := make([]string, 0, len(containerRequest.MustIncludeDeviceIDs))
+		for _, id := range containerRequest.MustIncludeDeviceIDs {
+			if _, ok := claimedGroups[id]; !ok {
+				return nil, fmt.Errorf("must-include device %s is not claimed by plugin %s", id, dp.resourceName)
+			}
+			if _, ok := availSet[id]; !ok {
+				return nil, fmt.Errorf("must-include device %s is not in available devices", id)
+			}
+			if _, dup := mustSet[id]; !dup {
+				mustSet[id] = struct{}{}
+				uniqueMust = append(uniqueMust, id)
+			}
+		}
+
+		if len(uniqueMust) > size {
+			return nil, fmt.Errorf("must-include count %d exceeds allocation size %d", len(uniqueMust), size)
+		}
+		if len(uniqueAvail) < size {
+			return nil, fmt.Errorf("available count %d is less than allocation size %d", len(uniqueAvail), size)
+		}
+
+		sort.Strings(uniqueMust)
+		selected := make([]string, 0, size)
+		seen := make(map[string]struct{}, size)
+		preferredGroups := make(map[string]struct{}, len(uniqueMust))
+		for _, id := range uniqueMust {
+			selected = append(selected, id)
+			seen[id] = struct{}{}
+			if grp := claimedGroups[id]; grp != "" {
+				preferredGroups[grp] = struct{}{}
+			}
+		}
+
+		remaining := make([]string, 0, len(uniqueAvail)-len(selected))
+		for _, id := range uniqueAvail {
+			if _, ok := seen[id]; !ok {
+				remaining = append(remaining, id)
+			}
+		}
+
+		sort.Slice(remaining, func(i, j int) bool {
+			ai, aj := remaining[i], remaining[j]
+			gi, gj := claimedGroups[ai], claimedGroups[aj]
+			_, pi := preferredGroups[gi]
+			_, pj := preferredGroups[gj]
+			if pi != pj {
+				return pi
+			}
+			if gi != gj {
+				return compareIOMMUGroups(gi, gj)
+			}
+			return ai < aj
+		})
+
+		for _, id := range remaining {
+			if len(selected) >= size {
+				break
+			}
+			selected = append(selected, id)
+		}
+
+		res.ContainerResponses = append(res.ContainerResponses, &pluginapi.ContainerPreferredAllocationResponse{
+			DeviceIDs: selected,
+		})
+	}
+
+	logrus.Debugf("GetPreferredAllocation response %s", res.String())
+	return res, nil
+}
+
+func compareIOMMUGroups(a, b string) bool {
+	if a == "" {
+		return false
+	}
+	if b == "" {
+		return true
+	}
+	ai, errA := strconv.Atoi(a)
+	bi, errB := strconv.Atoi(b)
+	if errA == nil && errB == nil {
+		return ai < bi
+	}
+	return a < b
+}
+
+func (dp *PCIDevicePlugin) register(epochCtx context.Context) error {
+	regCtx, cancel := context.WithTimeout(epochCtx, registerTimeout)
+	defer cancel()
+
+	kubeletSock := dp.kubeletSocket
+	if kubeletSock == "" {
+		kubeletSock = pluginapi.KubeletSocket
+	}
+	conn, err := gRPCConnect(regCtx, kubeletSock, registerTimeout)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	client := pluginapi.NewRegistrationClient(conn)
+	reqt := &pluginapi.RegisterRequest{
+		Version:      pluginapi.Version,
+		Endpoint:     path.Base(dp.socketPath),
+		ResourceName: dp.resourceName,
+	}
+	_, err = client.Register(regCtx, reqt)
+	return err
+}
+
+func (dp *PCIDevicePlugin) cleanupStaleSocket() error {
+	if err := os.Remove(dp.socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func (dp *PCIDevicePlugin) cleanupOwnedSocket(owned os.FileInfo) error {
+	if owned == nil {
+		return nil
+	}
+	cur, err := os.Stat(dp.socketPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !os.SameFile(owned, cur) {
+		logrus.Warnf("skipping removal of socket %s for %s: inode belongs to newer instance", dp.socketPath, dp.resourceName)
+		return nil
+	}
+	if err := os.Remove(dp.socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func (dp *PCIDevicePlugin) GetDevicePluginOptions(
+	_ context.Context,
+	_ *pluginapi.Empty,
+) (*pluginapi.DevicePluginOptions, error) {
+	return &pluginapi.DevicePluginOptions{
+		PreStartRequired:                false,
+		GetPreferredAllocationAvailable: true,
+	}, nil
+}
+
+func (dp *PCIDevicePlugin) PreStartContainer(
+	_ context.Context,
+	_ *pluginapi.PreStartContainerRequest,
+) (*pluginapi.PreStartContainerResponse, error) {
+	return &pluginapi.PreStartContainerResponse{}, nil
 }

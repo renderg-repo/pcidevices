@@ -2,6 +2,8 @@ package deviceplugins
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/sirupsen/logrus"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
@@ -9,88 +11,170 @@ import (
 	"github.com/harvester/pcidevices/pkg/apis/devices.harvesterhci.io/v1beta1"
 )
 
-func (dp *PCIDevicePlugin) MarkPCIDeviceAsHealthy(_ string, pciAddress string) {
-	go func() {
-		dp.health <- deviceHealth{
-			DevID:  pciAddress,
-			Health: pluginapi.Healthy,
-		}
-	}()
-}
-
-func (dp *PCIDevicePlugin) MarkPCIDeviceAsUnhealthy(pciAddress string) {
-	go func() {
-		dp.health <- deviceHealth{
-			DevID:  pciAddress,
-			Health: pluginapi.Unhealthy,
-		}
-	}()
-}
-
-// Looks for a PCIDevicePlugin with that resourceName, and returns it, or an error if it doesn't exist
-func Find(
-	resourceName string,
-	dps map[string]*PCIDevicePlugin,
-) *PCIDevicePlugin {
-	dp, found := dps[resourceName]
-	if !found {
+// Find looks up a PCIDevicePlugin by resourceName.
+func Find(resourceName string, dps map[string]*PCIDevicePlugin) *PCIDevicePlugin {
+	if dps == nil {
 		return nil
 	}
-	return dp
+	return dps[resourceName]
 }
 
-// Creates a new PCIDevicePlugin with that resourceName, and returns it
-func Create(ctx context.Context,
+// Create probes live VFIO state for pd and creates a PCIDevicePlugin when an IOMMU group exists.
+// Returns (nil, false, err) when live IOMMU group is absent so the caller does not store/start it.
+func Create(
+	ctx context.Context,
 	resourceName string,
-	pciAddressInitial string, // the initial PCI address to mark as healthy
-	pdsWithSameResourceName []*v1beta1.PCIDevice,
-) *PCIDevicePlugin {
-	// Check if there are any PCIDevicePlugins with that resourceName
-	pcidevs := []*PCIDevice{}
-	for _, pd := range pdsWithSameResourceName {
-		pcidevs = append(pcidevs, &PCIDevice{
-			pciID:      pd.Status.Address,
-			driver:     pd.Status.KernelDriverInUse,
-			pciAddress: pd.Status.Address, // this redundancy is here to distinguish between the ID and the PCI Address. They have the same value but mean different things
-			iommuGroup: pd.Status.IOMMUGroup,
-		})
+	pd *v1beta1.PCIDevice,
+	pdc *v1beta1.PCIDeviceClaim,
+) (*PCIDevicePlugin, bool, error) {
+	addr, err := resolveClaimAddress(pd, pdc)
+	if err != nil {
+		return nil, false, err
 	}
-	// Create the DevicePlugin
-	dp := NewPCIDevicePlugin(ctx, pcidevs, resourceName)
-	dp.MarkPCIDeviceAsHealthy(resourceName, pciAddressInitial)
-	return dp
-}
+	handler := getHandler()
+	dp := newPCIDevicePluginWithHandler(ctx, nil, resourceName, handler)
 
-// This function adds the PCIDevice to the device plugin, or creates the device plugin if it doesn't exist
-func (dp *PCIDevicePlugin) AddDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDeviceClaim) error {
-	_, exists := dp.iommuToPCIMap[pd.Status.Address]
+	liveGroup, ready, reason := dp.probeLiveVFIO(addr)
+	if liveGroup == "" {
+		return nil, false, fmt.Errorf("device %s for %s has no live IOMMU group: %s", addr, resourceName, reason)
+	}
+	numaNode := handler.GetDeviceNumaNode(dp.pciBasePath, addr)
 
-	// made AddDevice idempotent to make reconciles easier
-	// if device address doesnt exist in iommuGroupMap then it needs to be added
-	// if it exists then no-op
-	if !exists {
-		resourceName := pd.Status.ResourceName
-		logrus.Infof("Adding new claimed %s to device plugin", resourceName)
-		pcidevs := []*PCIDevice{{
-			pciID:      pd.Status.Address,
-			driver:     pd.Status.KernelDriverInUse,
-			pciAddress: pd.Status.Address,
-			iommuGroup: pd.Status.IOMMUGroup,
-		}}
-		devs := constructDPIdevices(pcidevs, dp.iommuToPCIMap)
-		dp.devs = append(dp.devs, devs...)
-		dp.MarkPCIDeviceAsHealthy(resourceName, pdc.Spec.Address)
+	health := pluginapi.Unhealthy
+	driver := ""
+	if pd != nil {
+		driver = pd.Status.KernelDriverInUse
+	}
+	if ready {
+		health = pluginapi.Healthy
+		driver = "vfio-pci"
 	}
 
-	return nil
+	dp.lock.Lock()
+	dp.devices[addr] = &managedDevice{
+		pciAddress: addr,
+		iommuGroup: liveGroup,
+		driver:     driver,
+		numaNode:   numaNode,
+		health:     health,
+		claimed:    true,
+		claimGen:   1,
+	}
+	dp.lock.Unlock()
+
+	return dp, ready, nil
 }
 
-// This function adds the PCIDevice to the device plugin, or creates the device plugin if it doesn't exist
+// AddDevice probes live VFIO state and adds or refreshes the claimed PCI device inside dp.
+func (dp *PCIDevicePlugin) AddDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDeviceClaim) (bool, error) {
+	if dp == nil {
+		return false, fmt.Errorf("device plugin is nil")
+	}
+	addr, err := resolveClaimAddress(pd, pdc)
+	if err != nil {
+		return false, err
+	}
+
+	liveGroup, ready, reason := dp.probeLiveVFIO(addr)
+	if liveGroup == "" {
+		dp.lock.Lock()
+		if d, ok := dp.devices[addr]; ok && d.claimed {
+			changed := d.health != pluginapi.Unhealthy || d.iommuGroup != ""
+			d.health = pluginapi.Unhealthy
+			d.iommuGroup = ""
+			if changed {
+				dp.notifyUpdateLocked()
+			}
+		}
+		dp.lock.Unlock()
+		return false, fmt.Errorf("device %s for %s has no live IOMMU group: %s", addr, dp.resourceName, reason)
+	}
+
+	h := dp.handler
+	if h == nil {
+		h = getHandler()
+	}
+	numaNode := h.GetDeviceNumaNode(dp.pciBasePath, addr)
+
+	health := pluginapi.Unhealthy
+	driver := ""
+	if pd != nil {
+		driver = pd.Status.KernelDriverInUse
+	}
+	if ready {
+		health = pluginapi.Healthy
+		driver = "vfio-pci"
+	}
+
+	dp.lock.Lock()
+	defer dp.lock.Unlock()
+
+	if d, exists := dp.devices[addr]; exists {
+		changed := !d.claimed || d.iommuGroup != liveGroup || d.health != health ||
+			d.driver != driver || d.numaNode != numaNode
+		if !d.claimed {
+			d.claimed = true
+			d.claimGen++
+		}
+		d.iommuGroup = liveGroup
+		d.driver = driver
+		d.numaNode = numaNode
+		d.health = health
+		if changed {
+			dp.notifyUpdateLocked()
+		}
+	} else {
+		logrus.Infof("Adding new claimed %s (%s, group %s) to device plugin", dp.resourceName, addr, liveGroup)
+		dp.devices[addr] = &managedDevice{
+			pciAddress: addr,
+			iommuGroup: liveGroup,
+			driver:     driver,
+			numaNode:   numaNode,
+			health:     health,
+			claimed:    true,
+			claimGen:   1,
+		}
+		dp.notifyUpdateLocked()
+	}
+	return ready, nil
+}
+
+// RemoveDevice unclaims a PCI device, bumps claimGen, marks it Unhealthy, and notifies subscribers.
 func (dp *PCIDevicePlugin) RemoveDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDeviceClaim) error {
-	resourceName := pd.Status.ResourceName
-	if dp != nil {
-		logrus.Infof("Removing %s from device plugin", resourceName)
-		dp.MarkPCIDeviceAsUnhealthy(pdc.Spec.Address)
+	if dp == nil {
+		return nil
 	}
+	addr := ""
+	if pdc != nil && strings.TrimSpace(pdc.Spec.Address) != "" {
+		addr = strings.TrimSpace(pdc.Spec.Address)
+	} else if pd != nil && strings.TrimSpace(pd.Status.Address) != "" {
+		addr = strings.TrimSpace(pd.Status.Address)
+	}
+	if addr == "" {
+		return nil
+	}
+
+	logrus.Infof("Removing %s (%s) from device plugin", dp.resourceName, addr)
+	dp.lock.Lock()
+	if d, ok := dp.devices[addr]; ok {
+		changed := d.claimed || d.health != pluginapi.Unhealthy
+		d.claimed = false
+		d.claimGen++
+		d.health = pluginapi.Unhealthy
+		if changed {
+			dp.notifyUpdateLocked()
+		}
+	}
+	dp.lock.Unlock()
 	return nil
+}
+
+func resolveClaimAddress(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDeviceClaim) (string, error) {
+	if pd != nil && strings.TrimSpace(pd.Status.Address) != "" {
+		return strings.TrimSpace(pd.Status.Address), nil
+	}
+	if pdc != nil && strings.TrimSpace(pdc.Spec.Address) != "" {
+		return strings.TrimSpace(pdc.Spec.Address), nil
+	}
+	return "", fmt.Errorf("PCI device address is empty")
 }

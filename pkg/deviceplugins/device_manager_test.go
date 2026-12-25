@@ -1,0 +1,667 @@
+package deviceplugins
+
+import (
+	"context"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/fsnotify/fsnotify"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
+
+	"github.com/harvester/pcidevices/pkg/apis/devices.harvesterhci.io/v1beta1"
+)
+
+type fakeDeviceHandler struct {
+	mu          sync.RWMutex
+	groups      map[string]string
+	drivers     map[string]string
+	numaNodes   map[string]int
+	charDevices map[string]bool
+	groupErr    map[string]error
+	driverErr   map[string]error
+	probeHook   func(addr string)
+}
+
+func newFakeDeviceHandler() *fakeDeviceHandler {
+	return &fakeDeviceHandler{
+		groups:      make(map[string]string),
+		drivers:     make(map[string]string),
+		numaNodes:   make(map[string]int),
+		charDevices: make(map[string]bool),
+		groupErr:    make(map[string]error),
+		driverErr:   make(map[string]error),
+	}
+}
+
+func (f *fakeDeviceHandler) setDevice(root, addr, group, driver string, numa int, vfioReady bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if group == "" {
+		delete(f.groups, addr)
+	} else {
+		f.groups[addr] = group
+	}
+	if driver == "" {
+		delete(f.drivers, addr)
+	} else {
+		f.drivers[addr] = driver
+	}
+	f.numaNodes[addr] = numa
+	f.charDevices[filepath.Join(root, vfioMount)] = vfioReady
+	if group != "" {
+		f.charDevices[filepath.Join(root, vfioDevicePath, group)] = vfioReady
+	}
+}
+
+func (f *fakeDeviceHandler) setCharDevice(path string, exists bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.charDevices[path] = exists
+}
+
+func (f *fakeDeviceHandler) GetDeviceIOMMUGroup(_ string, pciAddress string) (string, error) {
+	f.mu.RLock()
+	hook := f.probeHook
+	f.mu.RUnlock()
+	if hook != nil {
+		hook(pciAddress)
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if err := f.groupErr[pciAddress]; err != nil {
+		return "", err
+	}
+	return f.groups[pciAddress], nil
+}
+
+func (f *fakeDeviceHandler) GetDeviceDriver(_ string, pciAddress string) (string, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if err := f.driverErr[pciAddress]; err != nil {
+		return "", err
+	}
+	return f.drivers[pciAddress], nil
+}
+
+func (f *fakeDeviceHandler) GetDeviceNumaNode(_ string, pciAddress string) int {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if n, ok := f.numaNodes[pciAddress]; ok {
+		return n
+	}
+	return -1
+}
+
+func (f *fakeDeviceHandler) GetDevicePCIID(_ string, _ string) (string, error) {
+	return "10de:2204", nil
+}
+
+func (f *fakeDeviceHandler) CharDeviceExists(p string) bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.charDevices[p]
+}
+
+type fakeKubeletRegistrationServer struct {
+	mu       sync.Mutex
+	requests []*pluginapi.RegisterRequest
+	regCh    chan *pluginapi.RegisterRequest
+	failN    int32
+}
+
+func (s *fakeKubeletRegistrationServer) Register(
+	_ context.Context,
+	req *pluginapi.RegisterRequest,
+) (*pluginapi.Empty, error) {
+	if atomic.AddInt32(&s.failN, -1) >= 0 {
+		return nil, errors.New("simulated kubelet registration failure")
+	}
+	s.mu.Lock()
+	s.requests = append(s.requests, req)
+	s.mu.Unlock()
+	select {
+	case s.regCh <- req:
+	default:
+	}
+	return &pluginapi.Empty{}, nil
+}
+
+func startFakeKubelet(t *testing.T, dir string, failN int32) (string, *fakeKubeletRegistrationServer) {
+	t.Helper()
+	sockPath := filepath.Join(dir, "kubelet.sock")
+	lis, err := net.Listen("unix", sockPath)
+	require.NoError(t, err)
+	srv := grpc.NewServer()
+	regSrv := &fakeKubeletRegistrationServer{
+		regCh: make(chan *pluginapi.RegisterRequest, 16),
+		failN: failN,
+	}
+	pluginapi.RegisterRegistrationServer(srv, regSrv)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(func() {
+		srv.Stop()
+		_ = os.Remove(sockPath)
+	})
+	return sockPath, regSrv
+}
+
+func TestResolveDefaultDeviceRootAndCharDeviceCheck(t *testing.T) {
+	tmp := t.TempDir()
+	fallback := "/proc/1/root/"
+
+	// Missing preferred/dev falls back.
+	require.Equal(t, fallback, resolveDefaultDeviceRootWithCheck(filepath.Join(tmp, "missing"), fallback))
+
+	// Existing preferred/dev file (not dir) falls back.
+	fileRoot := filepath.Join(tmp, "file-root")
+	require.NoError(t, os.MkdirAll(fileRoot, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(fileRoot, "dev"), []byte("x"), 0644))
+	require.Equal(t, fallback, resolveDefaultDeviceRootWithCheck(fileRoot, fallback))
+
+	// Existing preferred/dev directory selects preferred root.
+	dirRoot := filepath.Join(tmp, "host-proc-1-root")
+	require.NoError(t, os.MkdirAll(filepath.Join(dirRoot, "dev"), 0755))
+	require.Equal(t, dirRoot, resolveDefaultDeviceRootWithCheck(dirRoot, fallback))
+
+	// CharDeviceExists rejects regular files and directories, accepts real /dev/null if present.
+	u := &DeviceUtilsHandler{}
+	require.False(t, u.CharDeviceExists(filepath.Join(fileRoot, "dev")))
+	require.False(t, u.CharDeviceExists(filepath.Join(dirRoot, "dev")))
+	require.False(t, u.CharDeviceExists(filepath.Join(tmp, "nope")))
+	if fi, err := os.Stat("/dev/null"); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+		require.True(t, u.CharDeviceExists("/dev/null"))
+	}
+}
+
+func TestCreateAddRemoveLiveVFIOAndUnhealthyRetention(t *testing.T) {
+	const resName = "nvidia.com/GA102_GEFORCE_RTX_3090"
+	root := resolveDefaultDeviceRoot()
+	fh := newFakeDeviceHandler()
+	SetHandler(fh)
+	t.Cleanup(func() { SetHandler(nil) })
+
+	pd1 := &v1beta1.PCIDevice{Status: v1beta1.PCIDeviceStatus{
+		Address: "0000:04:00.0", ResourceName: resName, IOMMUGroup: "118", KernelDriverInUse: "vfio-pci",
+	}}
+	pdc1 := &v1beta1.PCIDeviceClaim{Spec: v1beta1.PCIDeviceClaimSpec{Address: "0000:04:00.0"}}
+
+	// 1. Missing live iommu_group -> Create returns (nil, false, err).
+	dp, ready, err := Create(context.Background(), resName, pd1, pdc1)
+	require.Error(t, err)
+	require.Nil(t, dp)
+	require.False(t, ready)
+
+	// 2. Live iommu_group=114 exists, but /dev/vfio/114 not ready -> Create returns non-nil Unhealthy dp, ready=false.
+	fh.setDevice(root, "0000:04:00.0", "114", "vfio-pci", 0, false)
+	dp, ready, err = Create(context.Background(), resName, pd1, pdc1)
+	require.NoError(t, err)
+	require.NotNil(t, dp)
+	require.False(t, ready)
+	require.Equal(t, 1, dp.ActiveClaimCount())
+	require.Equal(t, 0, dp.GetCount())
+	grp, claimed := dp.GetCachedIOMMUGroup("0000:04:00.0")
+	require.True(t, claimed)
+	require.Equal(t, "114", grp, "live sysfs group 114 must override stale CRD group 118")
+
+	// 3. Once /dev/vfio/114 appears, AddDevice transitions existing device to Healthy without no-op.
+	fh.setDevice(root, "0000:04:00.0", "114", "vfio-pci", 0, true)
+	ready, err = dp.AddDevice(pd1, pdc1)
+	require.NoError(t, err)
+	require.True(t, ready)
+	require.Equal(t, 1, dp.ActiveClaimCount())
+	require.Equal(t, 1, dp.GetCount())
+
+	// 4. Add second GPU (unhealthy); remove first GPU -> ActiveClaimCount stays 1 (must NOT stop plugin!).
+	pd2 := &v1beta1.PCIDevice{Status: v1beta1.PCIDeviceStatus{
+		Address: "0000:85:00.0", ResourceName: resName, IOMMUGroup: "18", KernelDriverInUse: "vfio-pci",
+	}}
+	pdc2 := &v1beta1.PCIDeviceClaim{Spec: v1beta1.PCIDeviceClaimSpec{Address: "0000:85:00.0"}}
+	fh.setDevice(root, "0000:85:00.0", "18", "vfio-pci", 1, false)
+	ready, err = dp.AddDevice(pd2, pdc2)
+	require.NoError(t, err)
+	require.False(t, ready)
+	require.Equal(t, 2, dp.ActiveClaimCount())
+	require.Equal(t, 1, dp.GetCount())
+
+	require.NoError(t, dp.RemoveDevice(pd1, pdc1))
+	require.Equal(t, 1, dp.ActiveClaimCount(), "unhealthy second GPU still claimed")
+	require.Equal(t, 0, dp.GetCount())
+
+	// Periodic reconcile must NOT resurrect unclaimed pd1 even though its VFIO node still exists.
+	dp.reconcileDeviceHealth()
+	_, c1 := dp.GetCachedIOMMUGroup("0000:04:00.0")
+	require.False(t, c1)
+	require.Equal(t, 0, dp.GetCount())
+
+	// When pd2 becomes ready, reconcileDeviceHealth marks it Healthy.
+	fh.setDevice(root, "0000:85:00.0", "18", "vfio-pci", 1, true)
+	dp.reconcileDeviceHealth()
+	require.Equal(t, 1, dp.GetCount())
+
+	// Removing second GPU drops ActiveClaimCount to 0.
+	require.NoError(t, dp.RemoveDevice(pd2, pdc2))
+	require.Equal(t, 0, dp.ActiveClaimCount())
+	require.Equal(t, 0, dp.GetCount())
+}
+
+func TestAllocateLiveProbeSelfHealDedupAndContract(t *testing.T) {
+	const resName = "nvidia.com/GA102_GEFORCE_RTX_3090"
+	hostRoot := "/host/proc/1/root"
+	fh := newFakeDeviceHandler()
+	dp := newPCIDevicePluginWithHandler(context.Background(), []*PCIDevice{
+		{pciID: "0000:04:00.0", pciAddress: "0000:04:00.0", iommuGroup: "118", driver: "vfio-pci", numaNode: 0},
+		{pciID: "0000:04:00.1", pciAddress: "0000:04:00.1", iommuGroup: "118", driver: "vfio-pci", numaNode: 0},
+		{pciID: "0000:85:00.0", pciAddress: "0000:85:00.0", iommuGroup: "99", driver: "vfio-pci", numaNode: 1},
+	}, resName, fh)
+	dp.deviceRoot = hostRoot
+
+	// Live sysfs drifted to group 114 for 04:00.0/.1 and 18 for 85:00.0.
+	fh.setDevice(hostRoot, "0000:04:00.0", "114", "vfio-pci", 0, true)
+	fh.setDevice(hostRoot, "0000:04:00.1", "114", "vfio-pci", 0, true)
+	fh.setDevice(hostRoot, "0000:85:00.0", "18", "vfio-pci", 1, true)
+
+	// 1. Multi-container request including empty request + same-group dedup + never /host/proc/1/root prefix.
+	resp, err := dp.Allocate(context.Background(), &pluginapi.AllocateRequest{
+		ContainerRequests: []*pluginapi.ContainerAllocateRequest{
+			{DevicesIDs: []string{}},
+			{DevicesIDs: []string{"0000:04:00.0", "0000:04:00.1"}},
+			{DevicesIDs: []string{"0000:85:00.0"}},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.ContainerResponses, 3)
+
+	// Empty request keeps 1:1 empty response.
+	require.Empty(t, resp.ContainerResponses[0].Devices)
+	require.Empty(t, resp.ContainerResponses[0].Envs)
+
+	// Container 1: both devices in live group 114 -> /dev/vfio/vfio once + /dev/vfio/114 once.
+	c1 := resp.ContainerResponses[1]
+	require.Len(t, c1.Devices, 2)
+	require.Equal(t, "/dev/vfio/vfio", c1.Devices[0].HostPath)
+	require.Equal(t, "/dev/vfio/vfio", c1.Devices[0].ContainerPath)
+	require.Equal(t, "/dev/vfio/114", c1.Devices[1].HostPath)
+	require.Equal(t, "/dev/vfio/114", c1.Devices[1].ContainerPath)
+	require.Equal(t, "0000:04:00.0,0000:04:00.1", c1.Envs["PCI_RESOURCE_NVIDIA_COM_GA102_GEFORCE_RTX_3090"])
+
+	// Container 2: independent response for live group 18 (not leaked from Container 1).
+	c2 := resp.ContainerResponses[2]
+	require.Len(t, c2.Devices, 2)
+	require.Equal(t, "/dev/vfio/vfio", c2.Devices[0].HostPath)
+	require.Equal(t, "/dev/vfio/18", c2.Devices[1].HostPath)
+	require.Equal(t, "0000:85:00.0", c2.Envs["PCI_RESOURCE_NVIDIA_COM_GA102_GEFORCE_RTX_3090"])
+
+	// Cached IOMMU groups self-healed to 114 and 18.
+	g, ok := dp.GetCachedIOMMUGroup("0000:04:00.0")
+	require.True(t, ok)
+	require.Equal(t, "114", g)
+
+	// 2. Missing live /dev/vfio/18 fails Allocate, marks device Unhealthy, and notifies subscribers.
+	subID, subCh := dp.subscribe()
+	defer dp.unsubscribe(subID)
+	fh.setCharDevice(filepath.Join(hostRoot, vfioDevicePath, "18"), false)
+
+	_, err = dp.Allocate(context.Background(), &pluginapi.AllocateRequest{
+		ContainerRequests: []*pluginapi.ContainerAllocateRequest{
+			{DevicesIDs: []string{"0000:85:00.0"}},
+		},
+	})
+	require.Error(t, err)
+	select {
+	case <-subCh:
+	default:
+		t.Fatal("expected Unhealthy broadcast notification after Allocate probe failure")
+	}
+
+	// 3. Unclaimed device is rejected.
+	require.NoError(t, dp.RemoveDevice(nil, &v1beta1.PCIDeviceClaim{Spec: v1beta1.PCIDeviceClaimSpec{Address: "0000:85:00.0"}}))
+	_, err = dp.Allocate(context.Background(), &pluginapi.AllocateRequest{
+		ContainerRequests: []*pluginapi.ContainerAllocateRequest{
+			{DevicesIDs: []string{"0000:85:00.0"}},
+		},
+	})
+	require.Error(t, err)
+
+	// 4. Mid-probe RemoveDevice (claimGen change) is rejected fail closed.
+	fh.mu.Lock()
+	fh.probeHook = func(addr string) {
+		if addr == "0000:04:00.0" {
+			_ = dp.RemoveDevice(nil, &v1beta1.PCIDeviceClaim{Spec: v1beta1.PCIDeviceClaimSpec{Address: addr}})
+		}
+	}
+	fh.mu.Unlock()
+	_, err = dp.Allocate(context.Background(), &pluginapi.AllocateRequest{
+		ContainerRequests: []*pluginapi.ContainerAllocateRequest{
+			{DevicesIDs: []string{"0000:04:00.0"}},
+		},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "claim changed")
+}
+
+func TestGetPreferredAllocationValidationAndIOMMUClustering(t *testing.T) {
+	const resName = "nvidia.com/GA102_GEFORCE_RTX_3090"
+	dp := newPCIDevicePluginWithHandler(context.Background(), []*PCIDevice{
+		{pciID: "0000:04:00.0", pciAddress: "0000:04:00.0", iommuGroup: "114"},
+		{pciID: "0000:04:00.1", pciAddress: "0000:04:00.1", iommuGroup: "114"},
+		{pciID: "0000:85:00.0", pciAddress: "0000:85:00.0", iommuGroup: "18"},
+		{pciID: "0000:85:00.1", pciAddress: "0000:85:00.1", iommuGroup: "18"},
+		{pciID: "0000:99:00.0", pciAddress: "0000:99:00.0", iommuGroup: "50"},
+	}, resName, newFakeDeviceHandler())
+
+	// Unclaim 0000:99:00.0.
+	require.NoError(t, dp.RemoveDevice(nil, &v1beta1.PCIDeviceClaim{Spec: v1beta1.PCIDeviceClaimSpec{Address: "0000:99:00.0"}}))
+
+	// 1. MustInclude in group 114 pulls sibling in group 114 first and deduplicates inputs.
+	resp, err := dp.GetPreferredAllocation(context.Background(), &pluginapi.PreferredAllocationRequest{
+		ContainerRequests: []*pluginapi.ContainerPreferredAllocationRequest{
+			{
+				AvailableDeviceIDs:   []string{"0000:85:00.0", "0000:04:00.1", "0000:04:00.0", "0000:04:00.0", "0000:85:00.1"},
+				MustIncludeDeviceIDs: []string{"0000:04:00.0", "0000:04:00.0"},
+				AllocationSize:       2,
+			},
+			{
+				AvailableDeviceIDs: []string{"0000:04:00.0", "0000:85:00.1", "0000:85:00.0"},
+				AllocationSize:     2,
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.ContainerResponses, 2)
+	require.Equal(t, []string{"0000:04:00.0", "0000:04:00.1"}, resp.ContainerResponses[0].DeviceIDs)
+	require.Equal(t, []string{"0000:85:00.0", "0000:85:00.1"}, resp.ContainerResponses[1].DeviceIDs)
+
+	// 2. Reject unknown / unclaimed IDs, MustInclude not in Available, and bad sizes.
+	badCases := []struct {
+		name string
+		req  *pluginapi.ContainerPreferredAllocationRequest
+	}{
+		{
+			name: "unknown available ID",
+			req: &pluginapi.ContainerPreferredAllocationRequest{
+				AvailableDeviceIDs: []string{"0000:ff:00.0"}, AllocationSize: 1,
+			},
+		},
+		{
+			name: "unclaimed available ID",
+			req: &pluginapi.ContainerPreferredAllocationRequest{
+				AvailableDeviceIDs: []string{"0000:99:00.0"}, AllocationSize: 1,
+			},
+		},
+		{
+			name: "unclaimed must-include ID",
+			req: &pluginapi.ContainerPreferredAllocationRequest{
+				AvailableDeviceIDs: []string{"0000:04:00.0"}, MustIncludeDeviceIDs: []string{"0000:99:00.0"}, AllocationSize: 1,
+			},
+		},
+		{
+			name: "must-include not in available",
+			req: &pluginapi.ContainerPreferredAllocationRequest{
+				AvailableDeviceIDs: []string{"0000:04:00.0"}, MustIncludeDeviceIDs: []string{"0000:85:00.0"}, AllocationSize: 1,
+			},
+		},
+		{
+			name: "must-include exceeds allocation size",
+			req: &pluginapi.ContainerPreferredAllocationRequest{
+				AvailableDeviceIDs: []string{"0000:04:00.0", "0000:04:00.1"}, MustIncludeDeviceIDs: []string{"0000:04:00.0", "0000:04:00.1"}, AllocationSize: 1,
+			},
+		},
+		{
+			name: "available less than allocation size",
+			req: &pluginapi.ContainerPreferredAllocationRequest{
+				AvailableDeviceIDs: []string{"0000:04:00.0"}, AllocationSize: 2,
+			},
+		},
+		{
+			name: "negative allocation size",
+			req: &pluginapi.ContainerPreferredAllocationRequest{
+				AvailableDeviceIDs: []string{"0000:04:00.0"}, AllocationSize: -1,
+			},
+		},
+	}
+	for _, tc := range badCases {
+		_, err := dp.GetPreferredAllocation(context.Background(), &pluginapi.PreferredAllocationRequest{
+			ContainerRequests: []*pluginapi.ContainerPreferredAllocationRequest{tc.req},
+		})
+		require.Error(t, err, tc.name)
+	}
+}
+
+func TestSupervisorKubeletRestartMultiSubscriberAndSocketOwnership(t *testing.T) {
+	const resName = "nvidia.com/GA102_GEFORCE_RTX_3090"
+	dir := t.TempDir()
+	hostRoot := filepath.Join(dir, "hostroot")
+	// Intentionally omit <hostRoot>/dev/vfio initially to verify runHealthLoop tolerates missing vfio dir.
+	kubeletSock, regSrv := startFakeKubelet(t, dir, 1) // fail first registration to exercise retry
+
+	fh := newFakeDeviceHandler()
+	fh.setDevice(hostRoot, "0000:04:00.0", "114", "vfio-pci", 0, true)
+
+	dp := newPCIDevicePluginWithHandler(context.Background(), []*PCIDevice{
+		{pciID: "0000:04:00.0", pciAddress: "0000:04:00.0", iommuGroup: "114", driver: "vfio-pci", numaNode: 0},
+	}, resName, fh)
+	dp.socketPath = filepath.Join(dir, "kubevirt-rtx3090.sock")
+	dp.kubeletSocket = kubeletSock
+	dp.deviceRoot = hostRoot
+	dp.healthCheckInterval = 40 * time.Millisecond
+	dp.backoff = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dp.StartAsync(ctx)
+	require.True(t, dp.Started())
+
+	// Wait for first successful registration (after 1 retry).
+	select {
+	case req := <-regSrv.regCh:
+		require.Equal(t, resName, req.ResourceName)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial registration")
+	}
+
+	// Open TWO concurrent ListAndWatch streams to verify per-subscriber broadcast (no contention).
+	conn, err := gRPCConnect(ctx, dp.socketPath, 5*time.Second)
+	require.NoError(t, err)
+	defer conn.Close()
+	client := pluginapi.NewDevicePluginClient(conn)
+
+	s1, err := client.ListAndWatch(ctx, &pluginapi.Empty{})
+	require.NoError(t, err)
+	s2, err := client.ListAndWatch(ctx, &pluginapi.Empty{})
+	require.NoError(t, err)
+
+	r1, err := s1.Recv()
+	require.NoError(t, err)
+	require.Len(t, r1.Devices, 1)
+	r2, err := s2.Recv()
+	require.NoError(t, err)
+	require.Len(t, r2.Devices, 1)
+
+	// Trigger health drop -> BOTH subscribers must receive Unhealthy.
+	fh.setCharDevice(filepath.Join(hostRoot, vfioDevicePath, "114"), false)
+	waitHealthy := func(stream pluginapi.DevicePlugin_ListAndWatchClient, want string) {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			msg, recvErr := stream.Recv()
+			require.NoError(t, recvErr)
+			if len(msg.Devices) == 1 && msg.Devices[0].Health == want {
+				return
+			}
+		}
+		t.Fatalf("timed out waiting for health=%s", want)
+	}
+	waitHealthy(s1, pluginapi.Unhealthy)
+	waitHealthy(s2, pluginapi.Unhealthy)
+
+	// Simulate kubelet restart by removing the plugin socket -> supervisor restarts epoch and re-registers.
+	require.NoError(t, os.Remove(dp.socketPath))
+	select {
+	case req := <-regSrv.regCh:
+		require.Equal(t, resName, req.ResourceName)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for re-registration after socket removal")
+	}
+
+	// Verify Stop() sends empty deregistration list and is idempotent / nil-safe.
+	conn2, err := gRPCConnect(ctx, dp.socketPath, 5*time.Second)
+	require.NoError(t, err)
+	defer conn2.Close()
+	s3, err := pluginapi.NewDevicePluginClient(conn2).ListAndWatch(ctx, &pluginapi.Empty{})
+	require.NoError(t, err)
+	_, err = s3.Recv()
+	require.NoError(t, err)
+
+	deregCh := make(chan bool, 1)
+	go func() {
+		for {
+			msg, recvErr := s3.Recv()
+			if recvErr != nil {
+				deregCh <- false
+				return
+			}
+			if len(msg.Devices) == 0 {
+				deregCh <- true
+				return
+			}
+		}
+	}()
+
+	require.NoError(t, dp.Stop())
+	require.NoError(t, dp.Stop(), "Stop must be idempotent")
+	var nilDP *PCIDevicePlugin
+	require.NoError(t, nilDP.Stop(), "Stop must be nil-safe")
+	require.True(t, <-deregCh, "ListAndWatch must send empty deregistration list on Stop()")
+	_, statErr := os.Stat(dp.socketPath)
+	require.True(t, errors.Is(statErr, os.ErrNotExist), "Stop() must remove owned socket")
+}
+
+func TestSupervisorPollingFallbackWhenFsnotifyFailsAndInodeProtection(t *testing.T) {
+	const resName = "nvidia.com/AD102_GEFORCE_RTX_4090"
+	dir := t.TempDir()
+	hostRoot := filepath.Join(dir, "hostroot")
+	kubeletSock, regSrv := startFakeKubelet(t, dir, 0)
+
+	fh := newFakeDeviceHandler()
+	fh.setDevice(hostRoot, "0000:01:00.0", "22", "vfio-pci", 0, true)
+
+	dp := newPCIDevicePluginWithHandler(context.Background(), []*PCIDevice{
+		{pciID: "0000:01:00.0", pciAddress: "0000:01:00.0", iommuGroup: "22", driver: "vfio-pci", numaNode: 0},
+	}, resName, fh)
+	dp.socketPath = filepath.Join(dir, "kubevirt-rtx4090.sock")
+	dp.kubeletSocket = kubeletSock
+	dp.deviceRoot = hostRoot
+	dp.healthCheckInterval = 30 * time.Millisecond
+	dp.backoff = []time.Duration{15 * time.Millisecond}
+	dp.newWatcherFn = func() (*fsnotify.Watcher, error) {
+		return nil, errors.New("simulated fsnotify unavailable")
+	}
+
+	dp.StartAsync(context.Background())
+
+	select {
+	case <-regSrv.regCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial registration under polling fallback")
+	}
+
+	// Remove socket -> polling tick must still detect removal and re-register!
+	require.NoError(t, os.Remove(dp.socketPath))
+	select {
+	case <-regSrv.regCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for polling fallback re-registration after socket removal")
+	}
+
+	// Verify cleanupOwnedSocket refuses to delete a newer socket inode (os.SameFile protection).
+	ownedInfo, err := os.Stat(dp.socketPath)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(dp.socketPath))
+	replacementFile := dp.socketPath
+	require.NoError(t, os.WriteFile(replacementFile, []byte("newer-plugin"), 0600))
+	require.NoError(t, dp.cleanupOwnedSocket(ownedInfo))
+	_, err = os.Stat(replacementFile)
+	require.NoError(t, err, "cleanupOwnedSocket must NOT unlink a socket owned by a newer inode")
+
+	// Stop cleanly (and remove replacement manually so test cleans up).
+	require.NoError(t, dp.Stop())
+	_ = os.Remove(replacementFile)
+}
+
+func TestConcurrentAddRemoveAllocateStopRaceFree(t *testing.T) {
+	const resName = "nvidia.com/AD102_GEFORCE_RTX_4090"
+	dir := t.TempDir()
+	hostRoot := filepath.Join(dir, "hostroot")
+	kubeletSock, regSrv := startFakeKubelet(t, dir, 0)
+
+	fh := newFakeDeviceHandler()
+	fh.setDevice(hostRoot, "0000:01:00.0", "22", "vfio-pci", 0, true)
+	fh.setDevice(hostRoot, "0000:02:00.0", "23", "vfio-pci", 0, true)
+
+	dp := newPCIDevicePluginWithHandler(context.Background(), nil, resName, fh)
+	dp.socketPath = filepath.Join(dir, "kubevirt-race.sock")
+	dp.kubeletSocket = kubeletSock
+	dp.deviceRoot = hostRoot
+	dp.healthCheckInterval = 20 * time.Millisecond
+	dp.backoff = []time.Duration{10 * time.Millisecond}
+
+	pd1 := &v1beta1.PCIDevice{Status: v1beta1.PCIDeviceStatus{Address: "0000:01:00.0", ResourceName: resName, KernelDriverInUse: "vfio-pci"}}
+	pdc1 := &v1beta1.PCIDeviceClaim{Spec: v1beta1.PCIDeviceClaimSpec{Address: "0000:01:00.0"}}
+	pd2 := &v1beta1.PCIDevice{Status: v1beta1.PCIDeviceStatus{Address: "0000:02:00.0", ResourceName: resName, KernelDriverInUse: "vfio-pci"}}
+	pdc2 := &v1beta1.PCIDeviceClaim{Spec: v1beta1.PCIDeviceClaimSpec{Address: "0000:02:00.0"}}
+
+	_, _ = dp.AddDevice(pd1, pdc1)
+	dp.StartAsync(context.Background())
+
+	select {
+	case <-regSrv.regCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for registration")
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			_, _ = dp.AddDevice(pd2, pdc2)
+			_ = dp.RemoveDevice(pd2, pdc2)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			_, _ = dp.Allocate(context.Background(), &pluginapi.AllocateRequest{
+				ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIDs: []string{"0000:01:00.0"}}},
+			})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			_ = dp.ActiveClaimCount()
+			_ = dp.GetCount()
+			_ = dp.GetPCIDevices()
+			_, _ = dp.GetCachedIOMMUGroup("0000:01:00.0")
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			_, _ = dp.GetPreferredAllocation(context.Background(), &pluginapi.PreferredAllocationRequest{
+				ContainerRequests: []*pluginapi.ContainerPreferredAllocationRequest{
+					{AvailableDeviceIDs: []string{"0000:01:00.0"}, AllocationSize: 1},
+				},
+			})
+		}
+	}()
+	wg.Wait()
+	require.NoError(t, dp.Stop())
+}

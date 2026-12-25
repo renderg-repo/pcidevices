@@ -30,27 +30,67 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 	"kubevirt.io/client-go/log"
+	"kubevirt.io/kubevirt/pkg/util"
 )
+
+const hostProc1Root = "/host/proc/1/root"
 
 type DeviceHandler interface {
 	GetDeviceIOMMUGroup(basepath string, pciAddress string) (string, error)
 	GetDeviceDriver(basepath string, pciAddress string) (string, error)
 	GetDeviceNumaNode(basepath string, pciAddress string) (numaNode int)
 	GetDevicePCIID(basepath string, pciAddress string) (string, error)
+	CharDeviceExists(path string) bool
 }
 
 type DeviceUtilsHandler struct{}
 
-var Handler DeviceHandler
+var (
+	defaultDeviceHandler DeviceHandler = &DeviceUtilsHandler{}
+	handlerMu            sync.RWMutex
+	handlerOverride      DeviceHandler
+)
 
-// getDeviceIOMMUGroup gets devices iommu_group
-// e.g. /sys/bus/pci/devices/0000\:65\:00.0/iommu_group -> ../../../../../kernel/iommu_groups/45
+// getHandler returns the active DeviceHandler safely without racing on a global mutable variable.
+func getHandler() DeviceHandler {
+	handlerMu.RLock()
+	h := handlerOverride
+	handlerMu.RUnlock()
+	if h != nil {
+		return h
+	}
+	return defaultDeviceHandler
+}
+
+// SetHandler overrides the default DeviceHandler (primarily for tests); pass nil to restore default.
+func SetHandler(h DeviceHandler) {
+	handlerMu.Lock()
+	handlerOverride = h
+	handlerMu.Unlock()
+}
+
+// resolveDefaultDeviceRoot prefers /host/proc/1/root when its /dev directory exists (host /proc mounted
+// at /host/proc without hostPID), falling back to util.HostRootMount otherwise.
+func resolveDefaultDeviceRoot() string {
+	return resolveDefaultDeviceRootWithCheck(hostProc1Root, util.HostRootMount)
+}
+
+func resolveDefaultDeviceRootWithCheck(preferredRoot, fallbackRoot string) string {
+	if fi, err := os.Stat(filepath.Join(preferredRoot, "dev")); err == nil && fi.IsDir() {
+		return preferredRoot
+	}
+	return fallbackRoot
+}
+
+// GetDeviceIOMMUGroup gets a device's live iommu_group from sysfs.
+// e.g. /sys/bus/pci/devices/0000:65:00.0/iommu_group -> ../../../../../kernel/iommu_groups/45
 func (h *DeviceUtilsHandler) GetDeviceIOMMUGroup(basepath string, pciAddress string) (string, error) {
 	iommuLink := filepath.Join(basepath, pciAddress, "iommu_group")
 	iommuPath, err := os.Readlink(iommuLink)
@@ -62,7 +102,7 @@ func (h *DeviceUtilsHandler) GetDeviceIOMMUGroup(basepath string, pciAddress str
 	return iommuGroup, nil
 }
 
-// gets device driver
+// GetDeviceDriver gets a device's live bound kernel driver from sysfs.
 func (h *DeviceUtilsHandler) GetDeviceDriver(basepath string, pciAddress string) (string, error) {
 	driverLink := filepath.Join(basepath, pciAddress, "driver")
 	driverPath, err := os.Readlink(driverLink)
@@ -112,10 +152,13 @@ func (h *DeviceUtilsHandler) GetDevicePCIID(basepath string, pciAddress string) 
 	return "", fmt.Errorf("no pci_id is found")
 }
 
-func initHandler() {
-	if Handler == nil {
-		Handler = &DeviceUtilsHandler{}
+// CharDeviceExists reports whether path exists and is a character device node.
+func (h *DeviceUtilsHandler) CharDeviceExists(path string) bool {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false
 	}
+	return fi.Mode()&os.ModeCharDevice != 0
 }
 
 func waitForGRPCServer(ctx context.Context, socketPath string, timeout time.Duration) error {
@@ -134,8 +177,9 @@ func gRPCConnect(existingCtx context.Context, socketPath string, timeout time.Du
 	c, err := grpc.DialContext(ctx, socketPath,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithBlock(),
-		grpc.WithContextDialer(func(_ context.Context, addr string) (net.Conn, error) {
-			return net.DialTimeout("unix", addr, timeout)
+		grpc.WithContextDialer(func(dialCtx context.Context, addr string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(dialCtx, "unix", addr)
 		}),
 	)
 
@@ -158,7 +202,7 @@ func IsChanClosed(ch <-chan struct{}) bool {
 
 func formatVFIODeviceSpecs(devID string) []*v1beta1.DeviceSpec {
 	// always add /dev/vfio/vfio device as well
-	devSpecs := make([]*v1beta1.DeviceSpec, 0)
+	devSpecs := make([]*v1beta1.DeviceSpec, 0, 2)
 	devSpecs = append(devSpecs, &v1beta1.DeviceSpec{
 		HostPath:      vfioMount,
 		ContainerPath: vfioMount,

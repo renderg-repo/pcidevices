@@ -8,7 +8,6 @@ import (
 	"reflect"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/rancher/wrangler/pkg/relatedresource"
 	"github.com/sirupsen/logrus"
@@ -24,20 +23,6 @@ import (
 	"github.com/harvester/pcidevices/pkg/config"
 	"github.com/harvester/pcidevices/pkg/deviceplugins"
 	v1beta1gen "github.com/harvester/pcidevices/pkg/generated/controllers/devices.harvesterhci.io/v1beta1"
-)
-
-var (
-	// the pcidevice-controller runs 2 threads for all the registered handlers
-	// as a result there may be cases when processing multiple pcideviceclaims
-	// for same device types, there is a race condition in creating/updating the
-	// deviceplugin to register additional pcidevice addresses.
-	// the lock has been introduced to ensure serial updates to the deviceplugin map
-	// stored in the handler.
-	// the lock is called during pcideviceclaim creation and deletion operations
-	// to ensure that the deviceplugin updates are performed serially.
-	// this in turn helps ensure that the correct device capacity / allocation
-	// is updated in the corev1.NodeStatus.Allocatable and corev1.NodeStatus.Capacity
-	lock sync.Mutex
 )
 
 const (
@@ -57,7 +42,23 @@ type Handler struct {
 	pdClient      v1beta1gen.PCIDeviceClient
 	virtClient    kubecli.KubevirtClient
 	nodeName      string
+	lock          sync.Mutex
+	resourceLocks map[string]*sync.Mutex
 	devicePlugins map[string]*deviceplugins.PCIDevicePlugin
+}
+
+func (h *Handler) getResourceLock(resourceName string) *sync.Mutex {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+	if h.resourceLocks == nil {
+		h.resourceLocks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := h.resourceLocks[resourceName]
+	if !ok {
+		mu = &sync.Mutex{}
+		h.resourceLocks[resourceName] = mu
+	}
+	return mu
 }
 
 func Register(ctx context.Context, management *config.FactoryManager) error {
@@ -79,6 +80,7 @@ func Register(ctx context.Context, management *config.FactoryManager) error {
 		pdClient:      pdClient,
 		nodeName:      nodeName,
 		virtClient:    virtClient,
+		resourceLocks: make(map[string]*sync.Mutex),
 		devicePlugins: make(map[string]*deviceplugins.PCIDevicePlugin),
 	}
 
@@ -114,8 +116,10 @@ func (h *Handler) OnRemove(_ string, pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCID
 		return pdc, err
 	}
 
-	lock.Lock()
-	defer lock.Unlock()
+	resourceName := pd.Status.ResourceName
+	resLock := h.getResourceLock(resourceName)
+	resLock.Lock()
+	defer resLock.Unlock()
 
 	// Disable PCI Passthrough by unbinding from the vfio-pci device driver
 	err = h.disablePassthrough(pd)
@@ -123,26 +127,21 @@ func (h *Handler) OnRemove(_ string, pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCID
 		return pdc, err
 	}
 
-	// Find the DevicePlugin
-	resourceName := pd.Status.ResourceName
-	dp := deviceplugins.Find(
-		resourceName,
-		h.devicePlugins,
-	)
+	h.lock.Lock()
+	dp := deviceplugins.Find(resourceName, h.devicePlugins)
+	h.lock.Unlock()
 
 	if dp != nil {
-		err = dp.RemoveDevice(pd, pdc)
-		if err != nil {
+		if err := dp.RemoveDevice(pd, pdc); err != nil {
 			return pdc, err
 		}
-		// Check if that was the last device, and then shut down the dp
-		time.Sleep(5 * time.Second)
-		if dp.GetCount() == 0 {
-			err := dp.Stop()
-			if err != nil {
+		if dp.ActiveClaimCount() == 0 {
+			h.lock.Lock()
+			delete(h.devicePlugins, resourceName)
+			h.lock.Unlock()
+			if err := dp.Stop(); err != nil {
 				return pdc, err
 			}
-			delete(h.devicePlugins, resourceName)
 		}
 	}
 	return pdc, nil
@@ -290,38 +289,44 @@ func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim
 		return pdc, err
 	}
 
-	lock.Lock()
-	defer lock.Unlock()
+	resourceName := pd.Status.ResourceName
+	resLock := h.getResourceLock(resourceName)
+	resLock.Lock()
+	defer resLock.Unlock()
 
 	if err := h.permitHostDeviceInKubeVirt(pd); err != nil {
 		return pdc, fmt.Errorf("error updating kubevirt CR: %v", err)
 	}
 
 	// Enable PCI Passthrough on the device by binding it to vfio-pci driver
-	err = h.attemptToEnablePassthrough(pd, pdc)
+	err = h.attemptToEnablePassthrough(pd, pdcCopy)
 	if err != nil {
 		return pdc, err
 	}
 
-	// Find the DevicePlugin
-	resourceName := pd.Status.ResourceName
-	dp := deviceplugins.Find(
-		resourceName,
-		h.devicePlugins,
-	)
+	h.lock.Lock()
+	dp := deviceplugins.Find(resourceName, h.devicePlugins)
+	h.lock.Unlock()
+
+	var ready bool
 	if dp == nil {
-		pds := []*v1beta1.PCIDevice{pd}
-		dp, err = h.createDevicePlugin(pds, pdc)
+		dp, ready, err = h.createDevicePlugin(pd, pdcCopy)
 		if err != nil {
 			return pdc, err
 		}
-		// new plugin created. Need to store state.
-		h.devicePlugins[resourceName] = dp
 	} else {
-		// Add the Device to the DevicePlugin
-		if err := dp.AddDevice(pd, pdc); err != nil {
+		ready, err = dp.AddDevice(pd, pdcCopy)
+		if !dp.Started() {
+			if startErr := h.startDevicePlugin(dp); startErr != nil {
+				return pdc, startErr
+			}
+		}
+		if err != nil {
 			return pdc, err
 		}
+	}
+	if !ready {
+		return pdc, fmt.Errorf("device %s for claim %s is not ready in live VFIO yet", pd.Status.Address, pdc.Name)
 	}
 
 	if !pdcCopy.Status.PassthroughEnabled {
@@ -334,21 +339,27 @@ func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim
 }
 
 func (h *Handler) createDevicePlugin(
-	pds []*v1beta1.PCIDevice,
+	pd *v1beta1.PCIDevice,
 	pdc *v1beta1.PCIDeviceClaim,
-) (*deviceplugins.PCIDevicePlugin, error) {
-	resourceName := pds[0].Status.ResourceName
+) (*deviceplugins.PCIDevicePlugin, bool, error) {
+	resourceName := pd.Status.ResourceName
 	logrus.Infof("Creating DevicePlugin: %s", resourceName)
-	dp := deviceplugins.Create(h.ctx, resourceName, pdc.Spec.Address, pds)
-	h.devicePlugins[resourceName] = dp
-	// Start the DevicePlugin
-	if pdc.Status.PassthroughEnabled && !dp.Started() {
-		err := h.startDevicePlugin(dp)
-		if err != nil {
-			return nil, err
+	dp, ready, err := deviceplugins.Create(h.ctx, resourceName, pd, pdc)
+	if err != nil {
+		return nil, false, err
+	}
+	if dp != nil {
+		h.lock.Lock()
+		if h.devicePlugins == nil {
+			h.devicePlugins = make(map[string]*deviceplugins.PCIDevicePlugin)
+		}
+		h.devicePlugins[resourceName] = dp
+		h.lock.Unlock()
+		if err := h.startDevicePlugin(dp); err != nil {
+			return dp, false, err
 		}
 	}
-	return dp, nil
+	return dp, ready, nil
 }
 
 func (h *Handler) permitHostDeviceInKubeVirt(pd *v1beta1.PCIDevice) error {
@@ -379,11 +390,12 @@ func reconcileKubevirtCR(kvObj *kubevirtv1.KubeVirt, pd *v1beta1.PCIDevice) *kub
 	resourceName := pd.Status.ResourceName
 	// check if device is currently permitted
 	devPermitted := false
-	for _, permittedPCIDev := range permittedPCIDevices {
-		if permittedPCIDev.ResourceName == resourceName {
-			if permittedPCIDev.ExternalResourceProvider {
-				devPermitted = true
+	for i := range permittedPCIDevices {
+		if permittedPCIDevices[i].ResourceName == resourceName {
+			if !permittedPCIDevices[i].ExternalResourceProvider {
+				permittedPCIDevices[i].ExternalResourceProvider = true
 			}
+			devPermitted = true
 			break
 		}
 	}
@@ -416,23 +428,11 @@ func (h *Handler) getPCIDeviceForClaim(pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PC
 	return pd, nil
 }
 
-func (h *Handler) startDevicePlugin(
-	dp *deviceplugins.PCIDevicePlugin,
-) error {
-	if dp.Started() {
+func (h *Handler) startDevicePlugin(dp *deviceplugins.PCIDevicePlugin) error {
+	if dp == nil || dp.Started() {
 		return nil
 	}
-	// Start the plugin
-	stop := make(chan struct{})
-	go func() {
-		err := dp.Start(stop)
-		if err != nil {
-			logrus.Errorf("error starting %s device plugin: %s", dp.GetDeviceName(), err)
-		}
-		// TODO: test if deleting this stops the DevicePlugin
-		<-stop
-	}()
-	dp.SetStarted(stop)
+	dp.StartAsync(h.ctx)
 	return nil
 }
 
@@ -461,9 +461,7 @@ func (h *Handler) attemptToEnablePassthrough(pd *v1beta1.PCIDevice, pdc *v1beta1
 		}
 	}
 
-	pdc.Status.PassthroughEnabled = true
 	return nil
-
 }
 
 func (h *Handler) unbindOrphanedPCIDevices() error {
