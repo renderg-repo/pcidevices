@@ -206,22 +206,38 @@ func (h *Handler) OnRemove(_ string, pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCID
 	addrLock.Lock()
 	defer addrLock.Unlock()
 
-	// Re-verify PCIDevice identity under addrLock before touching host drivers so a concurrent
-	// PCIDevice recreation while waiting on addrLock cannot be mistakenly unbound.
+	resourceName := pd.Status.ResourceName
+	trackedRes, unlock := h.lockForAddressMigration(canonicalAddr, resourceName)
+	unlocked := false
+	releaseResLocks := func() {
+		if !unlocked {
+			unlocked = true
+			unlock()
+		}
+	}
+	defer releaseResLocks()
+
+	// Re-verify PCIDevice identity after acquiring both addrLock and resource locks, immediately
+	// before touching host drivers so a concurrent PCIDevice recreation during lock wait cannot
+	// be mistakenly unbound.
 	latestPD, latestAddr, reErr := h.getValidatedPCIDeviceForClaim(pdc)
 	if reErr != nil {
 		if errors.Is(reErr, errStaleOwnerUID) {
-			logrus.Warnf("skipping host disablePassthrough for stale deleting claim %s after re-check under lock: %v", pdc.Name, reErr)
+			logrus.Warnf("skipping host disablePassthrough for stale deleting claim %s after re-check under locks: %v", pdc.Name, reErr)
+			releaseResLocks()
 			if cleanupErr := h.cleanupStaleClaimPluginLocked(pdc, latestPD, canonicalAddr); cleanupErr != nil {
 				return pdc, cleanupErr
 			}
 			return pdc, nil
 		}
-		logrus.Errorf("Error re-verifying claim's device under lock: %s", reErr)
+		logrus.Errorf("Error re-verifying claim's device under locks: %s", reErr)
 		return pdc, reErr
 	}
 	if latestAddr != canonicalAddr {
-		return pdc, fmt.Errorf("PCIDevice address for claim %s changed from %q to %q while waiting for lock", pdc.Name, canonicalAddr, latestAddr)
+		return pdc, fmt.Errorf("PCIDevice address for claim %s changed from %q to %q while waiting for locks", pdc.Name, canonicalAddr, latestAddr)
+	}
+	if latestPD.Status.ResourceName != resourceName {
+		return pdc, fmt.Errorf("PCIDevice resourceName for claim %s changed from %q to %q while waiting for locks", pdc.Name, resourceName, latestPD.Status.ResourceName)
 	}
 	pd = latestPD
 
@@ -229,10 +245,6 @@ func (h *Handler) OnRemove(_ string, pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCID
 	pdNorm.Status.Address = canonicalAddr
 	pdcNorm := pdc.DeepCopy()
 	pdcNorm.Spec.Address = canonicalAddr
-
-	resourceName := pdNorm.Status.ResourceName
-	trackedRes, unlock := h.lockForAddressMigration(canonicalAddr, resourceName)
-	defer unlock()
 
 	// Disable PCI Passthrough by unbinding from the vfio-pci device driver
 	if h.disablePassthroughFn != nil {
