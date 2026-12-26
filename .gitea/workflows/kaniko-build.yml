@@ -1,0 +1,126 @@
+name: kaniko-build
+
+on:
+  push:
+    branches:
+      - orbit
+      - feat/orbit-0.3-iommu-vfio-hardening
+  workflow_dispatch:
+
+env:
+  SFBP_REGISTRY: registry.sfbp.cn
+  SFBP_IMAGE_NAME: orbit/pcidevices
+  GO_MODULE_PROXY: https://proxy.golang.org,https://goproxy.cn,direct
+  PRIMARY_REGISTRY_MIRROR: dockerhub-proxy.proxy.svc.cluster.local:5000
+
+jobs:
+  build-and-push:
+    runs-on:
+      - k8s-dind
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Derive image tag
+        id: vars
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref_name="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-}}"
+          if [ -z "${ref_name}" ]; then
+            ref_name="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo branch)"
+          fi
+          sanitized_ref="$(echo "${ref_name}" | tr '[:upper:]' '[:lower:]' | tr '/' '-')"
+          short_sha="$(git rev-parse --short=12 HEAD)"
+          echo "tag=${sanitized_ref}-${short_sha}" >> "${GITHUB_OUTPUT}"
+
+      - name: Prepare shared workspace
+        id: workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHARED_DIR=$(mktemp -d /data/pcidevices-build.XXXXXXXX)
+          echo "BUILD_DIR=$SHARED_DIR" >> "$GITHUB_ENV"
+          tar --exclude='./.git' -cf - . | tar -xf - -C "${SHARED_DIR}"
+          echo "path=${SHARED_DIR}" >> "${GITHUB_OUTPUT}"
+
+      - name: Configure Docker auth for Kaniko
+        env:
+          SFBP_REGISTRY_USERNAME: ${{ secrets.SFBP_REGISTRY_USERNAME }}
+          SFBP_REGISTRY_PASSWORD: ${{ secrets.SFBP_REGISTRY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${SFBP_REGISTRY_USERNAME:-}" ] || [ -z "${SFBP_REGISTRY_PASSWORD:-}" ]; then
+            echo "SFBP_REGISTRY_USERNAME and SFBP_REGISTRY_PASSWORD must be configured." >&2
+            exit 1
+          fi
+          umask 077
+          AUTH_DIR=$(mktemp -d /data/pcidevices-auth.XXXXXXXX)
+          auth_b64="$(printf '%s' "${SFBP_REGISTRY_USERNAME}:${SFBP_REGISTRY_PASSWORD}" | base64 | tr -d '\n')"
+          cat > "${AUTH_DIR}/config.json" <<EOF
+          {
+            "auths": {
+              "${SFBP_REGISTRY}": {
+                "auth": "${auth_b64}"
+              }
+            }
+          }
+          EOF
+          echo "auth_dir=${AUTH_DIR}" >> "${GITHUB_ENV}"
+
+      - name: Build and push pcidevices image with Kaniko
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ steps.vars.outputs.tag }}"
+          workspace="${{ steps.workspace.outputs.path }}"
+          auth_dir="${{ env.auth_dir }}"
+          mkdir -p /tmp/kaniko-cache
+          docker run --rm \
+            --network host \
+            -v "${workspace}:/workspace" \
+            -v "${auth_dir}:/kaniko/.docker:ro" \
+            -v /tmp/kaniko-cache:/cache \
+            gcr.io/kaniko-project/executor:debug \
+            --context=/workspace \
+            --dockerfile=/workspace/package/Dockerfile.kaniko \
+            --digest-file=/workspace/pcidevices-image.digest \
+            --destination="${SFBP_REGISTRY}/${SFBP_IMAGE_NAME}:${tag}" \
+            --insecure-pull \
+            --snapshot-mode=redo \
+            --push-retry=5 \
+            --image-download-retry=5 \
+            --image-fs-extract-retry=5 \
+            --verbosity=info \
+            --cache=false \
+            --registry-mirror="${PRIMARY_REGISTRY_MIRROR}" \
+            --registry-map=docker.io="${PRIMARY_REGISTRY_MIRROR}" \
+            --registry-map=index.docker.io="${PRIMARY_REGISTRY_MIRROR}" \
+            --registry-map=registry-1.docker.io="${PRIMARY_REGISTRY_MIRROR}" \
+            --registry-mirror=https://docker.nju.edu.cn \
+            --registry-mirror=https://hub-mirror.c.163.com \
+            --registry-mirror=https://dockerhub.huaweicloud.com \
+            --registry-mirror=https://mirror.swr.myhuaweicloud.com \
+            --registry-mirror=https://mirror.gcr.io \
+            --skip-tls-verify \
+            --insecure-registry="${PRIMARY_REGISTRY_MIRROR}" \
+            --build-arg=GOPROXY=${GO_MODULE_PROXY} \
+            --build-arg=TARGETOS=linux \
+            --build-arg=TARGETARCH=amd64
+
+          digest="$(cat "${workspace}/pcidevices-image.digest")"
+          if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Image digest missing or invalid." >&2
+            exit 1
+          fi
+          echo "Published image: ${SFBP_REGISTRY}/${SFBP_IMAGE_NAME}:${tag}"
+          echo "Published digest: ${digest}"
+
+      - name: Cleanup shared workspace
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "${BUILD_DIR:-}" "${auth_dir:-}" || true
