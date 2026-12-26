@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -27,6 +28,9 @@ type fakeDeviceHandler struct {
 	charDevices map[string]bool
 	groupErr    map[string]error
 	driverErr   map[string]error
+	configDead  map[string]bool
+	configErr   map[string]error
+	configHook  func(addr string) (bool, error, bool)
 	probeHook   func(addr string)
 }
 
@@ -38,6 +42,8 @@ func newFakeDeviceHandler() *fakeDeviceHandler {
 		charDevices: make(map[string]bool),
 		groupErr:    make(map[string]error),
 		driverErr:   make(map[string]error),
+		configDead:  make(map[string]bool),
+		configErr:   make(map[string]error),
 	}
 }
 
@@ -65,6 +71,33 @@ func (f *fakeDeviceHandler) setCharDevice(path string, exists bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.charDevices[path] = exists
+}
+
+func (f *fakeDeviceHandler) setConfigDead(addr string, dead bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if dead {
+		f.configDead[addr] = true
+	} else {
+		delete(f.configDead, addr)
+	}
+}
+
+func (f *fakeDeviceHandler) CheckPCIConfigHealthy(_ string, pciAddress string) (bool, error) {
+	f.mu.RLock()
+	hook := f.configHook
+	dead := f.configDead[pciAddress]
+	err := f.configErr[pciAddress]
+	f.mu.RUnlock()
+	if hook != nil {
+		if ok, herr, handled := hook(pciAddress); handled {
+			return ok, herr
+		}
+	}
+	if err != nil {
+		return false, err
+	}
+	return !dead, nil
 }
 
 func (f *fakeDeviceHandler) GetDeviceIOMMUGroup(_ string, pciAddress string) (string, error) {
@@ -236,14 +269,14 @@ func TestCreateAddRemoveLiveVFIOAndUnhealthyRetention(t *testing.T) {
 	require.Equal(t, 0, dp.GetCount())
 
 	// Periodic reconcile must NOT resurrect unclaimed pd1 even though its VFIO node still exists.
-	dp.reconcileDeviceHealth()
+	dp.reconcileDeviceHealth(context.Background())
 	_, c1 := dp.GetCachedIOMMUGroup("0000:04:00.0")
 	require.False(t, c1)
 	require.Equal(t, 0, dp.GetCount())
 
 	// When pd2 becomes ready, reconcileDeviceHealth marks it Healthy.
 	fh.setDevice(root, "0000:85:00.0", "18", "vfio-pci", 1, true)
-	dp.reconcileDeviceHealth()
+	dp.reconcileDeviceHealth(context.Background())
 	require.Equal(t, 1, dp.GetCount())
 
 	// Removing second GPU drops ActiveClaimCount to 0.
@@ -741,7 +774,7 @@ func TestR1Regressions(t *testing.T) {
 	reconcileDone := make(chan struct{})
 	go func() {
 		defer close(reconcileDone)
-		dpSlow.reconcileDeviceHealth()
+		dpSlow.reconcileDeviceHealth(context.Background())
 	}()
 	<-inSlowProbe
 
@@ -933,7 +966,7 @@ func TestR1Regressions(t *testing.T) {
 	seqBeforeFail := dpUnhealthy.devices["0000:04:00.0"].stateSeq
 	dpUnhealthy.lock.Unlock()
 	fhUnhealthy.setCharDevice(filepath.Join(hostRoot, vfioDevicePath, "114"), false)
-	dpUnhealthy.reconcileDeviceHealth()
+	dpUnhealthy.reconcileDeviceHealth(context.Background())
 	dpUnhealthy.lock.Lock()
 	require.Greater(t, dpUnhealthy.devices["0000:04:00.0"].stateSeq, seqBeforeFail, "failed reconcileDeviceHealth must bump stateSeq even when already Unhealthy")
 	dpUnhealthy.lock.Unlock()
@@ -1003,7 +1036,7 @@ func TestR1Regressions(t *testing.T) {
 	r4HealthDone := make(chan struct{})
 	go func() {
 		defer close(r4HealthDone)
-		dpR4.reconcileDeviceHealth()
+		dpR4.reconcileDeviceHealth(context.Background())
 	}()
 	<-healthPausedOnA
 
@@ -1078,4 +1111,463 @@ func TestR1Regressions(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Stop() blocked longer than 5s with a stalled raw Unix handshake connection")
 	}
+}
+
+func TestCheckPCIConfigHealthyFileParsing(t *testing.T) {
+	base := t.TempDir()
+	writeCfg := func(addr string, data []byte) {
+		dir := filepath.Join(base, addr)
+		require.NoError(t, os.MkdirAll(dir, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config"), data, 0644))
+	}
+
+	writeCfg("0000:05:00.0", []byte{0xde, 0x10, 0x04, 0x22}) // NVIDIA 0x10de:0x2204
+	writeCfg("0000:04:00.0", []byte{0xff, 0xff, 0xff, 0xff}) // Fallen off bus (0xffff)
+	writeCfg("0000:06:00.0", []byte{0x00, 0x00, 0x00, 0x00}) // Invalid 0x0000 vendor ID
+	writeCfg("0000:07:00.0", []byte{0xde})                   // Truncated short read
+
+	h := &DeviceUtilsHandler{}
+
+	ok, err := h.CheckPCIConfigHealthy(base, "0000:05:00.0")
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	ok, err = h.CheckPCIConfigHealthy(base, "0000:04:00.0")
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	ok, err = h.CheckPCIConfigHealthy(base, "0000:06:00.0")
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	ok, err = h.CheckPCIConfigHealthy(base, "0000:07:00.0")
+	require.Error(t, err)
+	require.False(t, ok)
+
+	ok, err = h.CheckPCIConfigHealthy(base, "0000:99:00.0")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.False(t, ok)
+}
+
+func TestPCIConfigFallenOffBusAndFLRDebounce(t *testing.T) {
+	hostRoot := t.TempDir()
+	resName := "nvidia.com/GA102_GEFORCE_RTX_3090"
+
+	// 1a. Create() on an already-dead 0xffff card uses resolveDefaultDeviceRoot(), reaches PCI config
+	// check (retrying once on 0xffff), and returns non-nil plugin with ready=false (Unhealthy immediately).
+	fh := newFakeDeviceHandler()
+	defaultRoot := resolveDefaultDeviceRoot()
+	fh.setDevice(defaultRoot, "0000:04:00.0", "118", "vfio-pci", 0, true)
+	fh.setDevice(hostRoot, "0000:04:00.0", "118", "vfio-pci", 0, true)
+	fh.setConfigDead("0000:04:00.0", true)
+	fh.setDevice(hostRoot, "0000:05:00.0", "119", "vfio-pci", 0, true)
+
+	var createCfgReads atomic.Int32
+	fh.mu.Lock()
+	fh.configHook = func(addr string) (bool, error, bool) {
+		if addr == "0000:04:00.0" {
+			createCfgReads.Add(1)
+			return false, nil, true
+		}
+		return false, nil, false
+	}
+	fh.mu.Unlock()
+
+	SetHandler(fh)
+	t.Cleanup(func() { SetHandler(nil) })
+
+	pdDead := &v1beta1.PCIDevice{Status: v1beta1.PCIDeviceStatus{Address: "0000:04:00.0", IOMMUGroup: "118", KernelDriverInUse: "vfio-pci"}}
+	pdcDead := &v1beta1.PCIDeviceClaim{Spec: v1beta1.PCIDeviceClaimSpec{Address: "0000:04:00.0"}}
+	createdDP, createdReady, err := Create(context.Background(), resName, pdDead, pdcDead)
+	require.NoError(t, err)
+	require.NotNil(t, createdDP)
+	require.False(t, createdReady, "Create() on already-dead 0xffff card must return ready=false")
+	require.Equal(t, int32(1), createCfgReads.Load(), "Create() must reach zero-sleep PCI config liveness check without sleeping under caller locks")
+	require.Equal(t, 1, createdDP.ActiveClaimCount())
+	require.Equal(t, 0, createdDP.GetCount())
+	fh.mu.Lock()
+	fh.configHook = nil
+	fh.mu.Unlock()
+
+	// 1b. AddDevice on dead 0xffff card initializes Unhealthy immediately while healthy sibling stays Healthy.
+	dp := newPCIDevicePluginWithHandler(context.Background(), nil, resName, fh)
+	dp.deviceRoot = hostRoot
+	dp.configRetryDelay = 5 * time.Millisecond
+	dp.configFailureMinSpan = 40 * time.Millisecond
+
+	ready, err := dp.AddDevice(pdDead, pdcDead)
+	require.NoError(t, err)
+	require.False(t, ready, "already-dead 0xffff card must initialize Unhealthy immediately")
+	require.Equal(t, 1, dp.ActiveClaimCount())
+	require.Equal(t, 0, dp.GetCount())
+
+	pdLive := &v1beta1.PCIDevice{Status: v1beta1.PCIDeviceStatus{Address: "0000:05:00.0", IOMMUGroup: "119", KernelDriverInUse: "vfio-pci"}}
+	pdcLive := &v1beta1.PCIDeviceClaim{Spec: v1beta1.PCIDeviceClaimSpec{Address: "0000:05:00.0"}}
+	ready, err = dp.AddDevice(pdLive, pdcLive)
+	require.NoError(t, err)
+	require.True(t, ready)
+	require.Equal(t, 2, dp.ActiveClaimCount())
+	require.Equal(t, 1, dp.GetCount())
+
+	// 2. Transient FLR (~100ms): first config read returns 0xffff, retry read returns valid -> stays Healthy!
+	var flrCalls atomic.Int32
+	fh.mu.Lock()
+	fh.configHook = func(addr string) (bool, error, bool) {
+		if addr != "0000:05:00.0" {
+			return false, nil, false
+		}
+		if flrCalls.Add(1) == 1 {
+			return false, nil, true
+		}
+		return true, nil, true
+	}
+	fh.mu.Unlock()
+	dp.reconcileDeviceHealth(context.Background())
+	require.Equal(t, int32(2), flrCalls.Load(), "transient 0xffff must trigger single retry")
+	require.Equal(t, 1, dp.GetCount(), "device recovered during FLR retry must stay Healthy")
+
+	// Allocate also survives a single transient FLR 0xffff read.
+	flrCalls.Store(0)
+	allocResp, err := dp.Allocate(context.Background(), &pluginapi.AllocateRequest{
+		ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIDs: []string{"0000:05:00.0"}}},
+	})
+	require.NoError(t, err)
+	require.Len(t, allocResp.ContainerResponses, 1)
+	require.Equal(t, int32(2), flrCalls.Load())
+
+	// 2b. Codex P1-3: If VFIO disappears during the FLR retry wait, recovered Vendor ID must NOT return stale topology!
+	flrCalls.Store(0)
+	fh.mu.Lock()
+	fh.configHook = func(addr string) (bool, error, bool) {
+		if addr != "0000:05:00.0" {
+			return false, nil, false
+		}
+		if flrCalls.Add(1) == 1 {
+			fh.charDevices[filepath.Join(hostRoot, vfioDevicePath, "119")] = false
+			return false, nil, true
+		}
+		return true, nil, true
+	}
+	fh.mu.Unlock()
+	_, err = dp.Allocate(context.Background(), &pluginapi.AllocateRequest{
+		ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIDs: []string{"0000:05:00.0"}}},
+	})
+	require.Error(t, err, "Allocate must reject allocation when VFIO vanished during FLR retry wait")
+	require.Contains(t, err.Error(), "missing char device")
+	require.Equal(t, 0, dp.GetCount())
+
+	// Restore 05:00.0 back to Healthy.
+	fh.mu.Lock()
+	fh.configHook = nil
+	fh.charDevices[filepath.Join(hostRoot, vfioDevicePath, "119")] = true
+	fh.mu.Unlock()
+	dp.reconcileDeviceHealth(context.Background())
+	require.Equal(t, 1, dp.GetCount())
+
+	// 2b-ii. Codex R2 P1-1: If VFIO disappears during a FAILED 0xffff retry, probe must classify it as
+	// non-config VFIO failure (NOT config-only debounce) and flip Healthy -> Unhealthy immediately on Tick 1!
+	flrCalls.Store(0)
+	fh.mu.Lock()
+	fh.configHook = func(addr string) (bool, error, bool) {
+		if addr != "0000:05:00.0" {
+			return false, nil, false
+		}
+		if flrCalls.Add(1) == 1 {
+			fh.charDevices[filepath.Join(hostRoot, vfioDevicePath, "119")] = false
+		}
+		return false, nil, true
+	}
+	fh.mu.Unlock()
+	dp.reconcileDeviceHealth(context.Background())
+	require.Equal(t, 0, dp.GetCount(), "VFIO loss during failed 0xffff retry must immediately flip Unhealthy without 2-cycle debounce")
+
+	fh.mu.Lock()
+	fh.configHook = nil
+	fh.charDevices[filepath.Join(hostRoot, vfioDevicePath, "119")] = true
+	fh.mu.Unlock()
+	dp.reconcileDeviceHealth(context.Background())
+	require.Equal(t, 1, dp.GetCount())
+
+	// 2c. Non-config I/O failure (EIO) flips Healthy -> Unhealthy immediately on Tick 1 without 2-tick hysteresis.
+	fh.mu.Lock()
+	fh.configErr["0000:05:00.0"] = syscall.EIO
+	fh.mu.Unlock()
+	dp.reconcileDeviceHealth(context.Background())
+	require.Equal(t, 0, dp.GetCount(), "EIO must flip Healthy -> Unhealthy immediately on Tick 1")
+	fh.mu.Lock()
+	delete(fh.configErr, "0000:05:00.0")
+	fh.mu.Unlock()
+	dp.reconcileDeviceHealth(context.Background())
+	require.Equal(t, 1, dp.GetCount())
+
+	// 3. Long SBR hysteresis: Healthy card hits persistent 0xffff on Tick 1 -> stays Healthy;
+	// rapid fsnotify re-probe within < configFailureMinSpan STILL stays Healthy;
+	// recovery before Tick 2 resets consecutiveConfigFailures cleanly!
+	fh.setConfigDead("0000:05:00.0", true)
+	dp.reconcileDeviceHealth(context.Background())
+	require.Equal(t, 1, dp.GetCount(), "first 0xffff tick must keep Healthy to filter SBR")
+	dp.reconcileDeviceHealth(context.Background())
+	require.Equal(t, 1, dp.GetCount(), "rapid back-to-back probe within minSpan must NOT trip prematurely")
+
+	fh.setConfigDead("0000:05:00.0", false)
+	dp.reconcileDeviceHealth(context.Background())
+	require.Equal(t, 1, dp.GetCount())
+	dp.lock.Lock()
+	require.Equal(t, 0, dp.devices["0000:05:00.0"].consecutiveConfigFailures)
+	dp.lock.Unlock()
+
+	// 4. Genuine fallen-off-bus card: Tick 1 + minSpan + Tick 2 -> flips Unhealthy & notifies subscribers!
+	subID, subCh := dp.subscribe()
+	defer dp.unsubscribe(subID)
+
+	fh.setConfigDead("0000:05:00.0", true)
+	dp.reconcileDeviceHealth(context.Background())
+	require.Equal(t, 1, dp.GetCount())
+
+	time.Sleep(50 * time.Millisecond)
+	dp.reconcileDeviceHealth(context.Background())
+	require.Equal(t, 0, dp.GetCount(), "confirmed second 0xffff tick after minSpan must mark Unhealthy")
+	select {
+	case <-subCh:
+	default:
+		t.Fatal("expected subscriber notification when fallen-off-bus device flipped Unhealthy")
+	}
+
+	// 5. Card recovers (e.g. after reboot): first valid read immediately flips back to Healthy!
+	fh.setConfigDead("0000:05:00.0", false)
+	dp.reconcileDeviceHealth(context.Background())
+	require.Equal(t, 1, dp.GetCount(), "valid config read must immediately restore Healthy")
+	select {
+	case <-subCh:
+	default:
+		t.Fatal("expected subscriber notification when recovered device flipped Healthy")
+	}
+
+	// 6. Allocate fail-closed: even BEFORE Tick 2 (0 prior failures), Allocate rejects dead 0xffff card
+	// and immediately flips it Unhealthy!
+	fh.setConfigDead("0000:05:00.0", true)
+	_, err = dp.Allocate(context.Background(), &pluginapi.AllocateRequest{
+		ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIDs: []string{"0000:05:00.0"}}},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "invalid vendor ID")
+	require.Equal(t, 0, dp.GetCount(), "Allocate failure on 0xffff must immediately mark device Unhealthy")
+
+	// 7. Dedicated single-device cancellation test (no earlier dead device blocking the probe):
+	// ctx timeout hits specifically during 0000:05:00.0's retry wait -> stays Healthy, Allocate wraps DeadlineExceeded.
+	fhCancel := newFakeDeviceHandler()
+	fhCancel.setDevice(hostRoot, "0000:05:00.0", "119", "vfio-pci", 0, true)
+	dpCancel := newPCIDevicePluginWithHandler(context.Background(), []*PCIDevice{
+		{pciID: "0000:05:00.0", pciAddress: "0000:05:00.0", iommuGroup: "119", driver: "vfio-pci"},
+	}, resName, fhCancel)
+	dpCancel.deviceRoot = hostRoot
+	dpCancel.configRetryDelay = 500 * time.Millisecond
+	dpCancel.reconcileDeviceHealth(context.Background())
+	require.Equal(t, 1, dpCancel.GetCount())
+
+	probedTarget := make(chan struct{}, 1)
+	fhCancel.mu.Lock()
+	fhCancel.configHook = func(addr string) (bool, error, bool) {
+		if addr == "0000:05:00.0" {
+			select {
+			case probedTarget <- struct{}{}:
+			default:
+			}
+			return false, nil, true
+		}
+		return false, nil, false
+	}
+	fhCancel.mu.Unlock()
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	recDone := make(chan struct{})
+	go func() {
+		defer close(recDone)
+		dpCancel.reconcileDeviceHealth(cancelCtx)
+	}()
+	<-probedTarget
+	cancel()
+	<-recDone
+	require.Equal(t, 1, dpCancel.GetCount(), "canceled probe during target retry wait must not mark Healthy device Unhealthy")
+
+	allocCtx, allocCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer allocCancel()
+	_, err = dpCancel.Allocate(allocCtx, &pluginapi.AllocateRequest{
+		ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIDs: []string{"0000:05:00.0"}}},
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, 1, dpCancel.GetCount(), "canceled Allocate probe must not falsely mark Healthy device Unhealthy")
+
+	// 8. GPU (.0) + companion Audio (.1) both drop to 0xffff -> both plugins isolate to 0 allocatable.
+	fhPair := newFakeDeviceHandler()
+	fhPair.setDevice(hostRoot, "0000:08:00.0", "123", "vfio-pci", 0, true)
+	fhPair.setDevice(hostRoot, "0000:08:00.1", "123", "vfio-pci", 0, true)
+	dpGPU := newPCIDevicePluginWithHandler(context.Background(), []*PCIDevice{
+		{pciID: "0000:08:00.0", pciAddress: "0000:08:00.0", iommuGroup: "123", driver: "vfio-pci"},
+	}, resName, fhPair)
+	dpAud := newPCIDevicePluginWithHandler(context.Background(), []*PCIDevice{
+		{pciID: "0000:08:00.1", pciAddress: "0000:08:00.1", iommuGroup: "123", driver: "vfio-pci"},
+	}, "nvidia.com/GA102_HIGH_DEFINITION_AUDIO_CONTROLLER", fhPair)
+	for _, p := range []*PCIDevicePlugin{dpGPU, dpAud} {
+		p.deviceRoot = hostRoot
+		p.configRetryDelay = 1 * time.Millisecond
+		p.configFailureMinSpan = 0
+		p.reconcileDeviceHealth(context.Background())
+		require.Equal(t, 1, p.GetCount())
+	}
+	fhPair.setConfigDead("0000:08:00.0", true)
+	fhPair.setConfigDead("0000:08:00.1", true)
+	for _, p := range []*PCIDevicePlugin{dpGPU, dpAud} {
+		p.reconcileDeviceHealth(context.Background())
+		p.reconcileDeviceHealth(context.Background())
+		require.Equal(t, 0, p.GetCount(), "both GPU and Audio companion must isolate to Unhealthy when physical card drops")
+	}
+}
+
+func TestPCIConfigConcurrencyGuards(t *testing.T) {
+	hostRoot := t.TempDir()
+	resName := "nvidia.com/GA102_GEFORCE_RTX_3090"
+
+	// 1. Codex P1-1: Multi-device Allocate verifies A, pauses on B while reconcileDeviceHealth observes
+	// Tick 1 configDead on A (staying Healthy for debounce) -> stateSeq++ must make Allocate fail closed!
+	fh1 := newFakeDeviceHandler()
+	fh1.setDevice(hostRoot, "0000:04:00.0", "114", "vfio-pci", 0, true)
+	fh1.setDevice(hostRoot, "0000:85:00.0", "118", "vfio-pci", 0, true)
+	dp1 := newPCIDevicePluginWithHandler(context.Background(), []*PCIDevice{
+		{pciID: "0000:04:00.0", pciAddress: "0000:04:00.0", iommuGroup: "114", driver: "vfio-pci"},
+		{pciID: "0000:85:00.0", pciAddress: "0000:85:00.0", iommuGroup: "118", driver: "vfio-pci"},
+	}, resName, fh1)
+	dp1.deviceRoot = hostRoot
+	dp1.configRetryDelay = 1 * time.Millisecond
+	dp1.configFailureMinSpan = 10 * time.Second
+	dp1.reconcileDeviceHealth(context.Background())
+	require.Equal(t, 2, dp1.GetCount())
+
+	allocPausedOnB := make(chan struct{})
+	releaseAllocOnB := make(chan struct{})
+	var hookedB atomic.Bool
+	fh1.mu.Lock()
+	fh1.probeHook = func(addr string) {
+		if addr == "0000:85:00.0" && hookedB.CompareAndSwap(false, true) {
+			close(allocPausedOnB)
+			<-releaseAllocOnB
+		}
+	}
+	fh1.mu.Unlock()
+
+	allocErrCh := make(chan error, 1)
+	go func() {
+		_, aErr := dp1.Allocate(context.Background(), &pluginapi.AllocateRequest{
+			ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIDs: []string{"0000:04:00.0", "0000:85:00.0"}}},
+		})
+		allocErrCh <- aErr
+	}()
+	<-allocPausedOnB
+
+	// Device A hits 0xffff on Tick 1 (still Healthy due to 2-tick debounce, but stateSeq++ invalidated A's snapshot).
+	fh1.setConfigDead("0000:04:00.0", true)
+	dp1.reconcileDeviceHealth(context.Background())
+	require.Equal(t, 2, dp1.GetCount(), "Tick 1 keeps 2-cycle health debounce")
+	close(releaseAllocOnB)
+	err := <-allocErrCh
+	require.Error(t, err, "Allocate final check must fail closed after Tick 1 configDead bumped stateSeq")
+	require.Contains(t, err.Error(), "multi-device allocation")
+
+	// 2. Codex P1-2: Allocate observes confirmed 0xffff while stateSeq advances concurrently -> Allocate
+	// MUST still apply Unhealthy and notify ListAndWatch for the same claimGen!
+	fh2 := newFakeDeviceHandler()
+	fh2.setDevice(hostRoot, "0000:04:00.0", "114", "vfio-pci", 0, true)
+	dp2 := newPCIDevicePluginWithHandler(context.Background(), []*PCIDevice{
+		{pciID: "0000:04:00.0", pciAddress: "0000:04:00.0", iommuGroup: "114", driver: "vfio-pci"},
+	}, resName, fh2)
+	dp2.deviceRoot = hostRoot
+	dp2.configRetryDelay = 1 * time.Millisecond
+	dp2.reconcileDeviceHealth(context.Background())
+	require.Equal(t, 1, dp2.GetCount())
+
+	subID2, subCh2 := dp2.subscribe()
+	defer dp2.unsubscribe(subID2)
+
+	allocInCfg := make(chan struct{})
+	releaseCfg := make(chan struct{})
+	var hookedCfg atomic.Bool
+	fh2.mu.Lock()
+	fh2.configHook = func(addr string) (bool, error, bool) {
+		if addr == "0000:04:00.0" && hookedCfg.CompareAndSwap(false, true) {
+			close(allocInCfg)
+			<-releaseCfg
+		}
+		return false, nil, true
+	}
+	fh2.mu.Unlock()
+
+	allocErrCh2 := make(chan error, 1)
+	go func() {
+		_, aErr := dp2.Allocate(context.Background(), &pluginapi.AllocateRequest{
+			ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIDs: []string{"0000:04:00.0"}}},
+		})
+		allocErrCh2 <- aErr
+	}()
+	<-allocInCfg
+	// Advance stateSeq concurrently on the same claimGen while Allocate is probing.
+	dp2.lock.Lock()
+	dp2.devices["0000:04:00.0"].stateSeq++
+	dp2.lock.Unlock()
+	close(releaseCfg)
+
+	err = <-allocErrCh2
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "invalid vendor ID")
+	require.Equal(t, 0, dp2.GetCount(), "Allocate must still mark Unhealthy even when stateSeq advanced concurrently")
+	select {
+	case <-subCh2:
+	default:
+		t.Fatal("expected subscriber notification when Allocate forced Unhealthy after concurrent stateSeq bump")
+	}
+
+	// 3. Codex P2-3: Stale successful AddDevice refresh must NOT overwrite a newer concurrent Allocate Unhealthy!
+	fh3 := newFakeDeviceHandler()
+	fh3.setDevice(hostRoot, "0000:04:00.0", "114", "vfio-pci", 0, true)
+	dp3 := newPCIDevicePluginWithHandler(context.Background(), []*PCIDevice{
+		{pciID: "0000:04:00.0", pciAddress: "0000:04:00.0", iommuGroup: "114", driver: "vfio-pci"},
+	}, resName, fh3)
+	dp3.deviceRoot = hostRoot
+	dp3.configRetryDelay = 1 * time.Millisecond
+	dp3.reconcileDeviceHealth(context.Background())
+	require.Equal(t, 1, dp3.GetCount())
+
+	addPaused := make(chan struct{})
+	releaseAdd := make(chan struct{})
+	var hookedAdd atomic.Bool
+	fh3.mu.Lock()
+	fh3.configHook = func(addr string) (bool, error, bool) {
+		if addr == "0000:04:00.0" && hookedAdd.CompareAndSwap(false, true) {
+			close(addPaused)
+			<-releaseAdd
+			return true, nil, true
+		}
+		return false, nil, false
+	}
+	fh3.mu.Unlock()
+
+	pd := &v1beta1.PCIDevice{Status: v1beta1.PCIDeviceStatus{Address: "0000:04:00.0", IOMMUGroup: "114", KernelDriverInUse: "vfio-pci"}}
+	pdc := &v1beta1.PCIDeviceClaim{Spec: v1beta1.PCIDeviceClaimSpec{Address: "0000:04:00.0"}}
+	addErrCh := make(chan error, 1)
+	go func() {
+		_, aErr := dp3.AddDevice(pd, pdc)
+		addErrCh <- aErr
+	}()
+	<-addPaused
+
+	// Card drops and Allocate marks it Unhealthy while AddDevice is paused before writeback.
+	fh3.setConfigDead("0000:04:00.0", true)
+	_, aErr := dp3.Allocate(context.Background(), &pluginapi.AllocateRequest{
+		ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIDs: []string{"0000:04:00.0"}}},
+	})
+	require.Error(t, aErr)
+	require.Equal(t, 0, dp3.GetCount())
+
+	close(releaseAdd)
+	require.Error(t, <-addErrCh, "stale successful AddDevice must reject commit after concurrent state change")
+	require.Equal(t, 0, dp3.GetCount(), "stale AddDevice must NOT overwrite Allocate's Unhealthy back to Healthy")
 }

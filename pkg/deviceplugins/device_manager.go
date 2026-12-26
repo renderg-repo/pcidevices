@@ -44,17 +44,19 @@ import (
 var _ pluginapi.DevicePluginServer = (*epochDevicePluginServer)(nil)
 
 const (
-	vfioDevicePath             = "/dev/vfio/"
-	vfioMount                  = "/dev/vfio/vfio"
-	pciBasePath                = "/sys/bus/pci/devices"
-	vfioDriverName             = "vfio-pci"
-	connectionTimeout          = 120 * time.Second
-	registerTimeout            = 30 * time.Second
-	grpcHandshakeTimeout       = 2 * time.Second
-	socketActiveDialTimeout    = 200 * time.Millisecond
-	deregisterGraceTimeout     = 1 * time.Second
-	defaultHealthCheckInterval = 15 * time.Second
-	PCIResourcePrefix          = "PCI_RESOURCE"
+	vfioDevicePath              = "/dev/vfio/"
+	vfioMount                   = "/dev/vfio/vfio"
+	pciBasePath                 = DefaultPCIBasePath
+	vfioDriverName              = "vfio-pci"
+	connectionTimeout           = 120 * time.Second
+	registerTimeout             = 30 * time.Second
+	grpcHandshakeTimeout        = 2 * time.Second
+	socketActiveDialTimeout     = 200 * time.Millisecond
+	deregisterGraceTimeout      = 1 * time.Second
+	defaultHealthCheckInterval  = 15 * time.Second
+	defaultConfigFailureMinSpan = 5 * time.Second
+	configFailureThreshold      = 2
+	PCIResourcePrefix           = "PCI_RESOURCE"
 )
 
 var defaultBackoffTime = []time.Duration{
@@ -73,14 +75,16 @@ type PCIDevice struct {
 }
 
 type managedDevice struct {
-	pciAddress string
-	iommuGroup string
-	driver     string
-	numaNode   int
-	health     string
-	claimed    bool
-	claimGen   uint64
-	stateSeq   uint64
+	pciAddress                string
+	iommuGroup                string
+	driver                    string
+	numaNode                  int
+	health                    string
+	claimed                   bool
+	claimGen                  uint64
+	stateSeq                  uint64
+	consecutiveConfigFailures int
+	firstConfigFailureAt      time.Time
 }
 
 // DeviceStarter is retained for compatibility with vgpu_device_manager.go.
@@ -91,16 +95,18 @@ type DeviceStarter struct {
 }
 
 type PCIDevicePlugin struct {
-	resourceName        string
-	socketPath          string
-	kubeletSocket       string
-	devicePath          string
-	deviceRoot          string
-	pciBasePath         string
-	healthCheckInterval time.Duration
-	backoff             []time.Duration
-	handler             DeviceHandler
-	newWatcherFn        func() (*fsnotify.Watcher, error)
+	resourceName         string
+	socketPath           string
+	kubeletSocket        string
+	devicePath           string
+	deviceRoot           string
+	pciBasePath          string
+	healthCheckInterval  time.Duration
+	configRetryDelay     time.Duration
+	configFailureMinSpan time.Duration
+	backoff              []time.Duration
+	handler              DeviceHandler
+	newWatcherFn         func() (*fsnotify.Watcher, error)
 
 	lock           sync.Mutex
 	devices        map[string]*managedDevice
@@ -163,21 +169,23 @@ func newPCIDevicePluginWithHandler(
 	}
 
 	return &PCIDevicePlugin{
-		resourceName:        resourceName,
-		socketPath:          serverSock,
-		kubeletSocket:       pluginapi.KubeletSocket,
-		devicePath:          vfioDevicePath,
-		deviceRoot:          resolveDefaultDeviceRoot(),
-		pciBasePath:         pciBasePath,
-		healthCheckInterval: defaultHealthCheckInterval,
-		backoff:             defaultBackoffTime,
-		handler:             handler,
-		newWatcherFn:        fsnotify.NewWatcher,
-		devices:             devices,
-		subscribers:         make(map[uint64]chan struct{}),
-		stopped:             make(chan struct{}),
-		supervisorDone:      make(chan struct{}),
-		ctx:                 ctx,
+		resourceName:         resourceName,
+		socketPath:           serverSock,
+		kubeletSocket:        pluginapi.KubeletSocket,
+		devicePath:           vfioDevicePath,
+		deviceRoot:           resolveDefaultDeviceRoot(),
+		pciBasePath:          pciBasePath,
+		healthCheckInterval:  defaultHealthCheckInterval,
+		configRetryDelay:     DefaultPCIConfigRetryDelay,
+		configFailureMinSpan: defaultConfigFailureMinSpan,
+		backoff:              defaultBackoffTime,
+		handler:              handler,
+		newWatcherFn:         fsnotify.NewWatcher,
+		devices:              devices,
+		subscribers:          make(map[uint64]chan struct{}),
+		stopped:              make(chan struct{}),
+		supervisorDone:       make(chan struct{}),
+		ctx:                  ctx,
 	}
 }
 
@@ -321,12 +329,16 @@ func (dp *PCIDevicePlugin) snapshotDevicesLocked() []*pluginapi.Device {
 	return devs
 }
 
-// probeLiveVFIO checks live sysfs iommu_group, vfio-pci binding, and host /dev/vfio char devices outside dp.lock.
-func (dp *PCIDevicePlugin) probeLiveVFIO(pciAddress string) (string, bool, string) {
-	h := dp.handler
-	if h == nil {
-		h = getHandler()
-	}
+type vfioProbeResult struct {
+	liveGroup  string
+	ready      bool
+	configDead bool
+	canceled   bool
+	cancelErr  error
+	reason     string
+}
+
+func (dp *PCIDevicePlugin) probeVFIOBinding(h DeviceHandler, pciAddress string) (string, bool, string) {
 	liveGroup, err := h.GetDeviceIOMMUGroup(dp.pciBasePath, pciAddress)
 	liveGroup = strings.TrimSpace(liveGroup)
 	if err != nil || liveGroup == "" {
@@ -345,6 +357,62 @@ func (dp *PCIDevicePlugin) probeLiveVFIO(pciAddress string) (string, bool, strin
 		return liveGroup, false, fmt.Sprintf("missing char device %s", vfioGroupPath)
 	}
 	return liveGroup, true, ""
+}
+
+// probeLiveVFIO checks live sysfs iommu_group, vfio-pci binding, host /dev/vfio char devices,
+// and PCI config space liveness outside dp.lock using dp.configRetryDelay.
+func (dp *PCIDevicePlugin) probeLiveVFIO(ctx context.Context, pciAddress string) vfioProbeResult {
+	retryDelay := dp.configRetryDelay
+	if retryDelay < 0 {
+		retryDelay = 0
+	}
+	return dp.probeLiveVFIOWithRetry(ctx, pciAddress, retryDelay)
+}
+
+// probeLiveVFIOWithRetry checks live sysfs/VFIO and PCI config space liveness with an explicit retryDelay.
+// Callers holding controller locks (Create/AddDevice) pass retryDelay=0 so they never sleep under locks.
+func (dp *PCIDevicePlugin) probeLiveVFIOWithRetry(ctx context.Context, pciAddress string, retryDelay time.Duration) vfioProbeResult {
+	h := dp.handler
+	if h == nil {
+		h = getHandler()
+	}
+	liveGroup, vfioOK, reason := dp.probeVFIOBinding(h, pciAddress)
+	if !vfioOK {
+		return vfioProbeResult{liveGroup: liveGroup, reason: reason}
+	}
+	if retryDelay < 0 {
+		retryDelay = 0
+	}
+	cfgOK, retried, cfgErr := checkPCIConfigWithRetry(ctx, dp.stopped, h, dp.pciBasePath, pciAddress, retryDelay)
+	if cfgErr != nil {
+		if errors.Is(cfgErr, context.Canceled) || errors.Is(cfgErr, context.DeadlineExceeded) {
+			return vfioProbeResult{liveGroup: liveGroup, canceled: true, cancelErr: cfgErr, reason: cfgErr.Error()}
+		}
+		return vfioProbeResult{liveGroup: liveGroup, reason: fmt.Sprintf("PCI config space read failed: %v", cfgErr)}
+	}
+	// Revalidate live VFIO group, driver, and char devices after either retry outcome so stale
+	// topology is never accepted and a driver/VFIO loss during retry never gets config-only debounce.
+	if retried {
+		if ctx != nil && ctx.Err() != nil {
+			return vfioProbeResult{liveGroup: liveGroup, canceled: true, cancelErr: ctx.Err(), reason: ctx.Err().Error()}
+		}
+		if IsChanClosed(dp.stopped) {
+			return vfioProbeResult{liveGroup: liveGroup, canceled: true, cancelErr: context.Canceled, reason: context.Canceled.Error()}
+		}
+		reGroup, reOK, reReason := dp.probeVFIOBinding(h, pciAddress)
+		if !reOK {
+			return vfioProbeResult{liveGroup: reGroup, reason: reReason}
+		}
+		liveGroup = reGroup
+	}
+	if !cfgOK {
+		return vfioProbeResult{
+			liveGroup:  liveGroup,
+			configDead: true,
+			reason:     "PCI config space returned invalid vendor ID (device likely fallen off PCIe bus)",
+		}
+	}
+	return vfioProbeResult{liveGroup: liveGroup, ready: true}
 }
 
 func (dp *PCIDevicePlugin) prepareSupervisor(parentCtx context.Context) (context.Context, context.CancelFunc, bool) {
@@ -633,7 +701,7 @@ func (dp *PCIDevicePlugin) runHealthLoop(
 	if !checkSocketExists() {
 		return
 	}
-	dp.reconcileDeviceHealth()
+	dp.reconcileDeviceHealth(epochCtx)
 
 	var (
 		watcher        *fsnotify.Watcher
@@ -709,7 +777,7 @@ func (dp *PCIDevicePlugin) runHealthLoop(
 				vfioDirWatched = false
 			}
 			if cleanEventName == vfioDir || strings.HasPrefix(cleanEventName, vfioPrefix) {
-				dp.reconcileDeviceHealth()
+				dp.reconcileDeviceHealth(epochCtx)
 			}
 		case <-ticker.C:
 			if !checkSocketExists() {
@@ -720,12 +788,15 @@ func (dp *PCIDevicePlugin) runHealthLoop(
 					vfioDirWatched = true
 				}
 			}
-			dp.reconcileDeviceHealth()
+			dp.reconcileDeviceHealth(epochCtx)
 		}
 	}
 }
 
-func (dp *PCIDevicePlugin) reconcileDeviceHealth() {
+func (dp *PCIDevicePlugin) reconcileDeviceHealth(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	dp.lock.Lock()
 	addrs := make([]string, 0, len(dp.devices))
 	for addr, d := range dp.devices {
@@ -736,7 +807,15 @@ func (dp *PCIDevicePlugin) reconcileDeviceHealth() {
 	dp.lock.Unlock()
 	sort.Strings(addrs)
 
+	minSpan := dp.configFailureMinSpan
+	if minSpan < 0 {
+		minSpan = 0
+	}
+
 	for _, addr := range addrs {
+		if ctx.Err() != nil || IsChanClosed(dp.stopped) {
+			return
+		}
 		dp.lock.Lock()
 		d, ok := dp.devices[addr]
 		if !ok || !d.claimed {
@@ -747,7 +826,10 @@ func (dp *PCIDevicePlugin) reconcileDeviceHealth() {
 		snapSeq := d.stateSeq
 		dp.lock.Unlock()
 
-		liveGroup, ready, _ := dp.probeLiveVFIO(addr)
+		res := dp.probeLiveVFIO(ctx, addr)
+		if res.canceled || ctx.Err() != nil || IsChanClosed(dp.stopped) {
+			return
+		}
 
 		dp.lock.Lock()
 		d, ok = dp.devices[addr]
@@ -755,25 +837,27 @@ func (dp *PCIDevicePlugin) reconcileDeviceHealth() {
 			dp.lock.Unlock()
 			continue
 		}
-		if ready {
+		if res.ready {
 			// Require exact stateSeq match for Healthy writeback so a slow success probe
 			// cannot overwrite a newer failure observation.
 			if d.stateSeq != snapSeq {
 				dp.lock.Unlock()
 				continue
 			}
+			d.consecutiveConfigFailures = 0
+			d.firstConfigFailureAt = time.Time{}
 			devChanged := false
 			if d.health != pluginapi.Healthy {
 				d.health = pluginapi.Healthy
 				devChanged = true
 			}
 			d.driver = vfioDriverName
-			if liveGroup != "" && d.iommuGroup != liveGroup {
+			if res.liveGroup != "" && d.iommuGroup != res.liveGroup {
 				oldGroup := d.iommuGroup
-				d.iommuGroup = liveGroup
+				d.iommuGroup = res.liveGroup
 				devChanged = true
 				if oldGroup != "" {
-					logrus.Warnf("Updated IOMMU group for PCI device %s: %s -> %s", addr, oldGroup, liveGroup)
+					logrus.Warnf("Updated IOMMU group for PCI device %s: %s -> %s", addr, oldGroup, res.liveGroup)
 				}
 			}
 			if devChanged {
@@ -784,6 +868,53 @@ func (dp *PCIDevicePlugin) reconcileDeviceHealth() {
 			continue
 		}
 
+		if res.configDead && d.health == pluginapi.Healthy {
+			now := time.Now()
+			// Always advance stateSeq on confirmed configDead so any in-flight Allocate holding an
+			// earlier snapshot fails closed at its final consistency check even during debounce.
+			groupChanged := false
+			if res.liveGroup != "" && d.iommuGroup != res.liveGroup {
+				oldGroup := d.iommuGroup
+				d.iommuGroup = res.liveGroup
+				groupChanged = true
+				if oldGroup != "" {
+					logrus.Warnf("Updated IOMMU group for PCI device %s: %s -> %s", addr, oldGroup, res.liveGroup)
+				}
+			}
+			if d.consecutiveConfigFailures == 0 {
+				d.consecutiveConfigFailures = 1
+				d.firstConfigFailureAt = now
+				d.stateSeq++
+				if groupChanged {
+					dp.notifyUpdateLocked()
+				}
+				logrus.Warnf("PCI device %s config space returned invalid vendor ID (1/%d before marking Unhealthy); awaiting next probe to rule out transient FLR/SBR", addr, configFailureThreshold)
+				dp.lock.Unlock()
+				continue
+			}
+			if minSpan > 0 && now.Sub(d.firstConfigFailureAt) < minSpan {
+				d.stateSeq++
+				if groupChanged {
+					dp.notifyUpdateLocked()
+				}
+				dp.lock.Unlock()
+				continue
+			}
+			d.consecutiveConfigFailures++
+			if d.consecutiveConfigFailures < configFailureThreshold {
+				d.stateSeq++
+				if groupChanged {
+					dp.notifyUpdateLocked()
+				}
+				dp.lock.Unlock()
+				continue
+			}
+			logrus.Errorf("PCI device %s confirmed fallen off PCIe bus (%s); marking Unhealthy", addr, res.reason)
+		} else if !res.configDead {
+			d.consecutiveConfigFailures = 0
+			d.firstConfigFailureAt = time.Time{}
+		}
+
 		// Failed probe (!ready): never discard a failure solely because a concurrent Allocate
 		// advanced stateSeq; mark Unhealthy and bump stateSeq++ so Allocate fails closed.
 		devChanged := false
@@ -791,12 +922,12 @@ func (dp *PCIDevicePlugin) reconcileDeviceHealth() {
 			d.health = pluginapi.Unhealthy
 			devChanged = true
 		}
-		if liveGroup != "" && d.iommuGroup != liveGroup {
+		if res.liveGroup != "" && d.iommuGroup != res.liveGroup {
 			oldGroup := d.iommuGroup
-			d.iommuGroup = liveGroup
+			d.iommuGroup = res.liveGroup
 			devChanged = true
 			if oldGroup != "" {
-				logrus.Warnf("Updated IOMMU group for PCI device %s: %s -> %s", addr, oldGroup, liveGroup)
+				logrus.Warnf("Updated IOMMU group for PCI device %s: %s -> %s", addr, oldGroup, res.liveGroup)
 			}
 		}
 		d.stateSeq++
@@ -897,7 +1028,7 @@ done:
 
 // Allocate validates each requested PCI device against live sysfs/VFIO before returning /dev/vfio specs.
 func (dp *PCIDevicePlugin) Allocate(
-	_ context.Context,
+	ctx context.Context,
 	r *pluginapi.AllocateRequest,
 ) (*pluginapi.AllocateResponse, error) {
 	logrus.Debugf("Allocate request %s", r.String())
@@ -948,21 +1079,44 @@ func (dp *PCIDevicePlugin) Allocate(
 				seqBefore := d.stateSeq
 				dp.lock.Unlock()
 
-				var (
-					ready  bool
-					reason string
-				)
-				liveGroup, ready, reason = dp.probeLiveVFIO(devID)
+				res := dp.probeLiveVFIO(ctx, devID)
+				if res.canceled {
+					return nil, fmt.Errorf("device %s live VFIO verification canceled: %w", devID, res.cancelErr)
+				}
+				if ctx != nil && ctx.Err() != nil {
+					return nil, fmt.Errorf("device %s live VFIO verification canceled: %w", devID, ctx.Err())
+				}
+				if IsChanClosed(dp.stopped) {
+					return nil, fmt.Errorf("device %s live VFIO verification canceled: %w", devID, context.Canceled)
+				}
+				liveGroup = res.liveGroup
 
 				dp.lock.Lock()
+				if ctx != nil && ctx.Err() != nil {
+					dp.lock.Unlock()
+					return nil, fmt.Errorf("device %s live VFIO verification canceled: %w", devID, ctx.Err())
+				}
+				if IsChanClosed(dp.stopped) {
+					dp.lock.Unlock()
+					return nil, fmt.Errorf("device %s live VFIO verification canceled: %w", devID, context.Canceled)
+				}
 				d, ok = dp.devices[devID]
-				if !ok || !d.claimed || d.claimGen != gen || d.stateSeq != seqBefore {
+				if !ok || !d.claimed || d.claimGen != gen {
 					dp.lock.Unlock()
 					return nil, fmt.Errorf("device %s state changed during allocation in plugin %s", devID, dp.resourceName)
 				}
-				if !ready {
+				if !res.ready {
+					// Apply confirmed failure to the same claimed generation even when stateSeq advanced
+					// concurrently while probing so Allocate's Unhealthy transition is never lost.
 					changed := d.health != pluginapi.Unhealthy
 					d.health = pluginapi.Unhealthy
+					if res.configDead {
+						d.consecutiveConfigFailures = configFailureThreshold
+						logrus.Errorf("Allocate rejected PCI device %s: %s; marking Unhealthy", devID, res.reason)
+					} else {
+						d.consecutiveConfigFailures = 0
+						d.firstConfigFailureAt = time.Time{}
+					}
 					if liveGroup != "" && d.iommuGroup != liveGroup {
 						oldGroup := d.iommuGroup
 						d.iommuGroup = liveGroup
@@ -976,8 +1130,14 @@ func (dp *PCIDevicePlugin) Allocate(
 						dp.notifyUpdateLocked()
 					}
 					dp.lock.Unlock()
-					return nil, fmt.Errorf("device %s failed live VFIO verification (%s)", devID, reason)
+					return nil, fmt.Errorf("device %s failed live VFIO verification (%s)", devID, res.reason)
 				}
+				if d.stateSeq != seqBefore {
+					dp.lock.Unlock()
+					return nil, fmt.Errorf("device %s state changed during allocation in plugin %s", devID, dp.resourceName)
+				}
+				d.consecutiveConfigFailures = 0
+				d.firstConfigFailureAt = time.Time{}
 				changed := false
 				if d.iommuGroup != liveGroup {
 					oldGroup := d.iommuGroup

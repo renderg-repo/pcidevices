@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
@@ -34,9 +35,14 @@ func Create(
 	handler := getHandler()
 	dp := newPCIDevicePluginWithHandler(ctx, nil, resourceName, handler)
 
-	liveGroup, ready, reason := dp.probeLiveVFIO(addr)
-	if liveGroup == "" {
-		return nil, false, fmt.Errorf("device %s for %s has no live IOMMU group: %s", addr, resourceName, reason)
+	// Use zero-sleep config probe because Create/AddDevice run under controller locks;
+	// transient FLR is recovered immediately by the lock-free health loop and claim requeue.
+	res := dp.probeLiveVFIOWithRetry(dp.ctx, addr, 0)
+	if res.canceled {
+		return nil, false, fmt.Errorf("device %s for %s probe canceled: %w", addr, resourceName, res.cancelErr)
+	}
+	if res.liveGroup == "" {
+		return nil, false, fmt.Errorf("device %s for %s has no live IOMMU group: %s", addr, resourceName, res.reason)
 	}
 	numaNode := handler.GetDeviceNumaNode(dp.pciBasePath, addr)
 
@@ -45,15 +51,17 @@ func Create(
 	if pd != nil {
 		driver = pd.Status.KernelDriverInUse
 	}
-	if ready {
+	if res.ready {
 		health = pluginapi.Healthy
 		driver = vfioDriverName
+	} else if res.configDead {
+		logrus.Errorf("PCI device %s for %s appears fallen off PCIe bus (%s); initializing as Unhealthy", addr, resourceName, res.reason)
 	}
 
 	dp.lock.Lock()
 	dp.devices[addr] = &managedDevice{
 		pciAddress: addr,
-		iommuGroup: liveGroup,
+		iommuGroup: res.liveGroup,
 		driver:     driver,
 		numaNode:   numaNode,
 		health:     health,
@@ -63,7 +71,7 @@ func Create(
 	}
 	dp.lock.Unlock()
 
-	return dp, ready, nil
+	return dp, res.ready, nil
 }
 
 // AddDevice probes live VFIO state and adds or refreshes the claimed PCI device inside dp.
@@ -76,8 +84,26 @@ func (dp *PCIDevicePlugin) AddDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDevi
 		return false, err
 	}
 
-	liveGroup, ready, reason := dp.probeLiveVFIO(addr)
-	if liveGroup == "" {
+	dp.lock.Lock()
+	var (
+		hadClaimed bool
+		snapGen    uint64
+		snapSeq    uint64
+	)
+	if existing, ok := dp.devices[addr]; ok && existing.claimed {
+		hadClaimed = true
+		snapGen = existing.claimGen
+		snapSeq = existing.stateSeq
+	}
+	dp.lock.Unlock()
+
+	// Use zero-sleep config probe because Create/AddDevice run under controller locks;
+	// transient FLR is recovered immediately by the lock-free health loop and claim requeue.
+	res := dp.probeLiveVFIOWithRetry(dp.ctx, addr, 0)
+	if res.canceled {
+		return false, fmt.Errorf("device %s for %s probe canceled: %w", addr, dp.resourceName, res.cancelErr)
+	}
+	if res.liveGroup == "" {
 		dp.lock.Lock()
 		if d, ok := dp.devices[addr]; ok && d.claimed {
 			changed := d.health != pluginapi.Unhealthy || d.iommuGroup != ""
@@ -85,12 +111,14 @@ func (dp *PCIDevicePlugin) AddDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDevi
 			d.stateSeq++
 			d.health = pluginapi.Unhealthy
 			d.iommuGroup = ""
+			d.consecutiveConfigFailures = 0
+			d.firstConfigFailureAt = time.Time{}
 			if changed {
 				dp.notifyUpdateLocked()
 			}
 		}
 		dp.lock.Unlock()
-		return false, fmt.Errorf("device %s for %s has no live IOMMU group: %s", addr, dp.resourceName, reason)
+		return false, fmt.Errorf("device %s for %s has no live IOMMU group: %s", addr, dp.resourceName, res.reason)
 	}
 
 	h := dp.handler
@@ -104,37 +132,46 @@ func (dp *PCIDevicePlugin) AddDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDevi
 	if pd != nil {
 		driver = pd.Status.KernelDriverInUse
 	}
-	if ready {
+	if res.ready {
 		health = pluginapi.Healthy
 		driver = vfioDriverName
+	} else if res.configDead {
+		logrus.Errorf("PCI device %s for %s appears fallen off PCIe bus (%s); keeping Unhealthy", addr, dp.resourceName, res.reason)
 	}
 
 	dp.lock.Lock()
 	defer dp.lock.Unlock()
 
 	if d, exists := dp.devices[addr]; exists {
+		// Prevent a stale successful AddDevice refresh from overwriting a newer concurrent failure
+		// (e.g. Allocate or reconcileDeviceHealth marking Unhealthy while AddDevice was probing).
+		if res.ready && hadClaimed && d.claimed && (d.claimGen != snapGen || d.stateSeq != snapSeq) {
+			return false, fmt.Errorf("device %s state changed concurrently during AddDevice in plugin %s", addr, dp.resourceName)
+		}
 		oldGroup := d.iommuGroup
-		changed := !d.claimed || oldGroup != liveGroup || d.health != health ||
+		changed := !d.claimed || oldGroup != res.liveGroup || d.health != health ||
 			d.driver != driver || d.numaNode != numaNode
 		// Unconditionally bump claimGen & stateSeq so in-flight slow probes cannot overwrite newer AddDevice state.
 		d.claimed = true
 		d.claimGen++
 		d.stateSeq++
-		d.iommuGroup = liveGroup
+		d.iommuGroup = res.liveGroup
 		d.driver = driver
 		d.numaNode = numaNode
 		d.health = health
-		if oldGroup != "" && oldGroup != liveGroup {
-			logrus.Warnf("Updated IOMMU group for PCI device %s: %s -> %s", addr, oldGroup, liveGroup)
+		d.consecutiveConfigFailures = 0
+		d.firstConfigFailureAt = time.Time{}
+		if oldGroup != "" && oldGroup != res.liveGroup {
+			logrus.Warnf("Updated IOMMU group for PCI device %s: %s -> %s", addr, oldGroup, res.liveGroup)
 		}
 		if changed {
 			dp.notifyUpdateLocked()
 		}
 	} else {
-		logrus.Infof("Adding new claimed %s (%s, group %s) to device plugin", dp.resourceName, addr, liveGroup)
+		logrus.Infof("Adding new claimed %s (%s, group %s) to device plugin", dp.resourceName, addr, res.liveGroup)
 		dp.devices[addr] = &managedDevice{
 			pciAddress: addr,
-			iommuGroup: liveGroup,
+			iommuGroup: res.liveGroup,
 			driver:     driver,
 			numaNode:   numaNode,
 			health:     health,
@@ -144,7 +181,7 @@ func (dp *PCIDevicePlugin) AddDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDevi
 		}
 		dp.notifyUpdateLocked()
 	}
-	return ready, nil
+	return res.ready, nil
 }
 
 // RemoveDevice unclaims a PCI device, bumps claimGen and stateSeq, marks it Unhealthy, and notifies subscribers.
@@ -165,6 +202,8 @@ func (dp *PCIDevicePlugin) RemoveDevice(pd *v1beta1.PCIDevice, pdc *v1beta1.PCID
 		d.claimGen++
 		d.stateSeq++
 		d.health = pluginapi.Unhealthy
+		d.consecutiveConfigFailures = 0
+		d.firstConfigFailureAt = time.Time{}
 		if changed {
 			dp.notifyUpdateLocked()
 		}

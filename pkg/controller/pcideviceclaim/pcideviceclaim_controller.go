@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"reflect"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/rancher/wrangler/pkg/relatedresource"
@@ -58,6 +60,8 @@ type Handler struct {
 	attemptEnableFn      func(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDeviceClaim) error
 	disablePassthroughFn func(pd *v1beta1.PCIDevice) error
 	unbindDriverFn       func(addr, driver string) error
+	isBoundToDriverFn    func(driverPath, addr string) bool
+	pciConfigCheckFn     func(ctx context.Context, addr string, retryDelay time.Duration) (bool, error)
 	startPluginFn        func(dp *deviceplugins.PCIDevicePlugin) error
 }
 
@@ -202,6 +206,24 @@ func (h *Handler) OnRemove(_ string, pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCID
 		return pdc, err
 	}
 
+	// Run debounced PCI config liveness check outside addrLock/resLock so 250ms FLR retry waits
+	// never block unrelated claims sharing the resource.
+	skipHostDisable := false
+	if h.disablePassthroughFn == nil {
+		accessible, cfgErr := h.checkPCIConfigAccessible(h.ctx, canonicalAddr, deviceplugins.DefaultPCIConfigRetryDelay)
+		if cfgErr != nil && (errors.Is(cfgErr, context.Canceled) || errors.Is(cfgErr, context.DeadlineExceeded)) {
+			return pdc, cfgErr
+		}
+		if !accessible {
+			if isPCIDeviceDeadOrGone(accessible, cfgErr) {
+				logrus.Warnf("skipping host vfio-pci unbind/rebind for %s (%s): PCI config space inaccessible (err=%v); device likely fallen off PCIe bus", pd.Name, canonicalAddr, cfgErr)
+				skipHostDisable = true
+			} else {
+				return pdc, fmt.Errorf("failed checking PCI config space for %s (%s): %w", pd.Name, canonicalAddr, cfgErr)
+			}
+		}
+	}
+
 	addrLock := h.getAddrLock(canonicalAddr)
 	addrLock.Lock()
 	defer addrLock.Unlock()
@@ -249,7 +271,7 @@ func (h *Handler) OnRemove(_ string, pdc *v1beta1.PCIDeviceClaim) (*v1beta1.PCID
 	// Disable PCI Passthrough by unbinding from the vfio-pci device driver
 	if h.disablePassthroughFn != nil {
 		err = h.disablePassthroughFn(pdNorm)
-	} else {
+	} else if !skipHostDisable {
 		err = h.disablePassthrough(pdNorm)
 	}
 	if err != nil {
@@ -356,14 +378,66 @@ func (h *Handler) enablePassthrough(pd *v1beta1.PCIDevice) error {
 	return err
 }
 
-// disablePassthrough will unbind and bind device to the original driver
+// disablePassthrough will unbind and bind device to the original driver.
+// Runs a zero-sleep PCI config re-check under caller locks (debounced retry runs outside locks in OnRemove).
+// Permanent read/absence errors (ENOENT/ENODEV/EIO/EOF) skip host unbind cleanly; an unconfirmed
+// zero-sleep 0xffff/0x0000 (possible transient FLR starting during lock wait) returns a retryable error
+// so OnRemove requeues for outside-lock debounced confirmation before releasing the Claim finalizer.
 func (h *Handler) disablePassthrough(pd *v1beta1.PCIDevice) error {
+	accessible, cfgErr := h.checkPCIConfigAccessible(h.ctx, pd.Status.Address, 0)
+	if cfgErr != nil && (errors.Is(cfgErr, context.Canceled) || errors.Is(cfgErr, context.DeadlineExceeded)) {
+		return cfgErr
+	}
+	if !accessible {
+		if cfgErr == nil {
+			return fmt.Errorf("PCI config space for %s (%s) transiently returned invalid vendor ID under lock; requeuing for debounced confirmation", pd.Name, pd.Status.Address)
+		}
+		if isPCIDeviceDeadOrGone(accessible, cfgErr) {
+			logrus.Warnf("skipping host vfio-pci unbind/rebind for %s (%s): PCI config space inaccessible (err=%v); device likely fallen off PCIe bus", pd.Name, pd.Status.Address, cfgErr)
+			return nil
+		}
+		return fmt.Errorf("failed checking PCI config space for %s (%s): %w", pd.Name, pd.Status.Address, cfgErr)
+	}
+
 	err := unbindDeviceFromDriver(pd.Status.Address, vfioPCIDriver)
 	if err != nil {
 		return fmt.Errorf("failed unbinding driver: (%s)", err)
 	}
 
 	return h.bindDeviceToOriginalDriver(pd)
+}
+
+func (h *Handler) isDeviceBoundToDriver(driverPath, addr string) bool {
+	if h.isBoundToDriverFn != nil {
+		return h.isBoundToDriverFn(driverPath, addr)
+	}
+	return deviceBoundToDriver(driverPath, addr)
+}
+
+func (h *Handler) checkPCIConfigAccessible(ctx context.Context, addr string, retryDelay time.Duration) (bool, error) {
+	if h.pciConfigCheckFn != nil {
+		return h.pciConfigCheckFn(ctx, addr, retryDelay)
+	}
+	return deviceplugins.CheckPCIConfigAccessibleWithRetry(
+		ctx,
+		deviceplugins.DefaultPCIBasePath,
+		addr,
+		retryDelay,
+	)
+}
+
+func isPCIDeviceDeadOrGone(accessible bool, err error) bool {
+	if accessible {
+		return false
+	}
+	if err == nil {
+		return true
+	}
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.ENODEV) ||
+		errors.Is(err, syscall.EIO) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // This function unbinds the device with PCI Address addr from the given driver
@@ -479,6 +553,17 @@ func (h *Handler) reconcilePCIDeviceClaims(_ string, pdc *v1beta1.PCIDeviceClaim
 	pdNorm := pd.DeepCopy()
 	pdNorm.Status.Address = canonicalAddr
 	pdcCopy.Spec.Address = canonicalAddr
+
+	// Run debounced PCI config liveness check outside addrLock/resLock when host bind will be needed.
+	if h.attemptEnableFn == nil && !h.isDeviceBoundToDriver(vfioPCIDriverPath, canonicalAddr) {
+		accessible, cfgErr := h.checkPCIConfigAccessible(h.ctx, canonicalAddr, deviceplugins.DefaultPCIConfigRetryDelay)
+		if !accessible {
+			if cfgErr != nil {
+				return pdc, fmt.Errorf("refusing to enable passthrough for %s (%s): PCI config space check failed: %w", pdNorm.Name, canonicalAddr, cfgErr)
+			}
+			return pdc, fmt.Errorf("refusing to enable passthrough for %s (%s): PCI config space returned invalid vendor ID (device likely fallen off PCIe bus)", pdNorm.Name, canonicalAddr)
+		}
+	}
 
 	resourceName := pdNorm.Status.ResourceName
 	addrLock := h.getAddrLock(canonicalAddr)
@@ -799,7 +884,16 @@ func (h *Handler) startDevicePlugin(dp *deviceplugins.PCIDevicePlugin) error {
 }
 
 func (h *Handler) attemptToEnablePassthrough(pd *v1beta1.PCIDevice, pdc *v1beta1.PCIDeviceClaim) error {
-	if !deviceBoundToDriver(vfioPCIDriverPath, pd.Status.Address) {
+	if !h.isDeviceBoundToDriver(vfioPCIDriverPath, pd.Status.Address) {
+		// Fresh zero-sleep PCI config re-check under caller locks immediately before touching host drivers.
+		accessible, cfgErr := h.checkPCIConfigAccessible(h.ctx, pd.Status.Address, 0)
+		if !accessible {
+			if cfgErr != nil {
+				return fmt.Errorf("refusing to enable passthrough for %s (%s): PCI config space check failed: %w", pd.Name, pd.Status.Address, cfgErr)
+			}
+			return fmt.Errorf("refusing to enable passthrough for %s (%s): PCI config space returned invalid vendor ID (device likely fallen off PCIe bus)", pd.Name, pd.Status.Address)
+		}
+
 		logrus.Infof("Enabling passthrough for PDC: %s", pdc.Name)
 		// Only unbind from driver is a driver is currently in use
 		if strings.TrimSpace(pd.Status.KernelDriverInUse) != "" {
@@ -928,6 +1022,17 @@ func (h *Handler) UnbindOrphanedPCIDevices(ctx context.Context, failedAddrs map[
 			continue
 		}
 
+		// Debounced check outside locks avoids sleeping under addrLock/resLock.
+		accessible, cfgErr := h.checkPCIConfigAccessible(ctx, canonicalAddr, deviceplugins.DefaultPCIConfigRetryDelay)
+		if errors.Is(cfgErr, context.Canceled) || errors.Is(cfgErr, context.DeadlineExceeded) || (ctx != nil && ctx.Err() != nil) {
+			logrus.Warnf("orphan cleanup aborted while checking PCI config for %s (%s): %v", pd.Name, canonicalAddr, cfgErr)
+			return
+		}
+		if !accessible {
+			logrus.Warnf("orphan cleanup skipping %s (%s): PCI config space inaccessible (err=%v); refusing vfio-pci unbind on fallen-off-bus device", pd.Name, canonicalAddr, cfgErr)
+			continue
+		}
+
 		// Lock order: addrLock -> resLock (matching reconcilePCIDeviceClaims and OnRemove).
 		addrLock := h.getAddrLock(canonicalAddr)
 		addrLock.Lock()
@@ -948,7 +1053,17 @@ func (h *Handler) UnbindOrphanedPCIDevices(ctx context.Context, failedAddrs map[
 			continue
 		}
 		if !pciDeviceIsClaimedSlice(pd, latestPDCs, h.nodeName) && (ctx == nil || ctx.Err() == nil) {
-			if unbindErr := unbindFn(canonicalAddr, vfioPCIDriver); unbindErr != nil {
+			// Fresh zero-sleep liveness re-check under locks immediately before unbind to close lock-wait TOCTOU.
+			liveOK, liveErr := h.checkPCIConfigAccessible(ctx, canonicalAddr, 0)
+			if errors.Is(liveErr, context.Canceled) || errors.Is(liveErr, context.DeadlineExceeded) || (ctx != nil && ctx.Err() != nil) {
+				resLock.Unlock()
+				addrLock.Unlock()
+				logrus.Warnf("orphan cleanup aborted during in-lock PCI config check for %s (%s): %v", pd.Name, canonicalAddr, liveErr)
+				return
+			}
+			if !liveOK {
+				logrus.Warnf("orphan cleanup skipping %s (%s) after in-lock PCI config re-check (err=%v)", pd.Name, canonicalAddr, liveErr)
+			} else if unbindErr := unbindFn(canonicalAddr, vfioPCIDriver); unbindErr != nil {
 				logrus.Warnf("orphan cleanup failed unbinding %s (%s) from %s: %v", pd.Name, canonicalAddr, vfioPCIDriver, unbindErr)
 			}
 		}

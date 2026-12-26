@@ -3,10 +3,13 @@ package pcideviceclaim
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -271,6 +274,10 @@ func (m *mockDeviceHandler) CharDeviceExists(p string) bool {
 	return m.vfioOK[base]
 }
 
+func (m *mockDeviceHandler) CheckPCIConfigHealthy(_, _ string) (bool, error) {
+	return true, nil
+}
+
 func TestPCIDeviceIsClaimedAndGetPCIDeviceForClaimSafety(t *testing.T) {
 	dev := &v1beta1.PCIDevice{
 		ObjectMeta: v1.ObjectMeta{Name: "node1-000004000", UID: types.UID("uid-gpu0")},
@@ -482,6 +489,9 @@ func TestUnbindOrphanedPCIDevicesSkipsFailedAndRechecksUnderLock(t *testing.T) {
 		pdClient:      fakeclients.PCIDevicesClient(cs.DevicesV1beta1().PCIDevices),
 		nodeName:      "node1",
 		resourceLocks: make(map[string]*sync.Mutex),
+		pciConfigCheckFn: func(_ context.Context, _ string, _ time.Duration) (bool, error) {
+			return true, nil
+		},
 		unbindDriverFn: func(addr, driver string) error {
 			unbound = append(unbound, addr+":"+driver)
 			return errors.New("simulated unbind warning must not panic")
@@ -848,4 +858,196 @@ func TestResourceNameChangeMigrationAndIdentityMismatchRejection(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func TestFallenOffBusDeviceSkipsHostUnbindAndRefusesEnable(t *testing.T) {
+	resName := "nvidia.com/GA102_GEFORCE_RTX_3090"
+	deadOrphanPD := &v1beta1.PCIDevice{
+		ObjectMeta: v1.ObjectMeta{Name: "node1-000004000", Labels: map[string]string{"nodename": "node1"}, UID: types.UID("dead-uid")},
+		Status:     v1beta1.PCIDeviceStatus{Address: "0000:04:00.0", NodeName: "node1", ResourceName: resName, KernelDriverInUse: vfioPCIDriver, IOMMUGroup: "118"},
+	}
+	healthyOrphanPD := &v1beta1.PCIDevice{
+		ObjectMeta: v1.ObjectMeta{Name: "node1-000005000", Labels: map[string]string{"nodename": "node1"}, UID: types.UID("healthy-uid")},
+		Status:     v1beta1.PCIDeviceStatus{Address: "0000:05:00.0", NodeName: "node1", ResourceName: resName, KernelDriverInUse: vfioPCIDriver, IOMMUGroup: "119"},
+	}
+	cs := fake.NewSimpleClientset(deadOrphanPD, healthyOrphanPD)
+	pdcCtl := &fakeClaimController{cache: &fakeClaimCache{}}
+
+	var unbound []string
+	var configDelayLog []time.Duration
+	h := &Handler{
+		ctx:           context.Background(),
+		pdcClient:     pdcCtl,
+		pdClient:      fakeclients.PCIDevicesClient(cs.DevicesV1beta1().PCIDevices),
+		nodeName:      "node1",
+		devicePlugins: make(map[string]*deviceplugins.PCIDevicePlugin),
+		resourceLocks: make(map[string]*sync.Mutex),
+		isBoundToDriverFn: func(_, _ string) bool {
+			return false
+		},
+		pciConfigCheckFn: func(_ context.Context, addr string, retryDelay time.Duration) (bool, error) {
+			if addr == "0000:05:00.0" {
+				configDelayLog = append(configDelayLog, retryDelay)
+			}
+			if addr == "0000:04:00.0" {
+				return false, nil // 0xffff fallen off PCIe bus
+			}
+			return true, nil
+		},
+		unbindDriverFn: func(addr, driver string) error {
+			unbound = append(unbound, addr+":"+driver)
+			return nil
+		},
+	}
+
+	// 1. UnbindOrphanedPCIDevices skips dead 0xffff orphan and still unbinds healthy orphan,
+	// checking debounced outside lock and zero-sleep inside lock immediately before unbind.
+	h.UnbindOrphanedPCIDevices(context.Background(), nil)
+	require.Equal(t, []string{"0000:05:00.0:vfio-pci"}, unbound, "dead 0xffff orphan must NOT be unbound from vfio-pci")
+	require.Equal(t, []time.Duration{deviceplugins.DefaultPCIConfigRetryDelay, 0}, configDelayLog, "must run debounced check outside lock and zero-sleep re-check under lock")
+
+	// 2. Codex P1-4 / R2 P2-3 TOCTOU under real addrLock contention: hold addrLock while outside-lock
+	// debounced check passes, verify goroutine blocks on addrLock before in-lock zero-sleep check,
+	// flip device to 0xffff, unlock addrLock, and verify in-lock check catches it and skips unbind!
+	unbound = nil
+	outsideDone := make(chan struct{}, 1)
+	inLockCalled := make(chan struct{}, 1)
+	var deviceDead atomic.Bool
+	h.pciConfigCheckFn = func(_ context.Context, addr string, retryDelay time.Duration) (bool, error) {
+		if addr != "0000:05:00.0" {
+			return false, nil
+		}
+		if retryDelay > 0 {
+			select {
+			case outsideDone <- struct{}{}:
+			default:
+			}
+			return !deviceDead.Load(), nil
+		}
+		select {
+		case inLockCalled <- struct{}{}:
+		default:
+		}
+		return !deviceDead.Load(), nil
+	}
+	addrMu := h.getAddrLock("0000:05:00.0")
+	addrMu.Lock()
+	orphanDone := make(chan struct{})
+	go func() {
+		defer close(orphanDone)
+		h.UnbindOrphanedPCIDevices(context.Background(), nil)
+	}()
+	select {
+	case <-outsideDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for outside-lock debounced PCI config check")
+	}
+	// While addrMu is held, the in-lock zero-sleep check must NOT execute.
+	select {
+	case <-inLockCalled:
+		t.Fatal("in-lock PCI config check executed before acquiring addrLock")
+	case <-time.After(30 * time.Millisecond):
+	}
+	deviceDead.Store(true)
+	addrMu.Unlock()
+	<-orphanDone
+	select {
+	case <-inLockCalled:
+	default:
+		t.Fatal("expected in-lock PCI config re-check after acquiring addrLock")
+	}
+	require.Empty(t, unbound, "device that fell off bus while waiting on addrLock must NOT be unbound")
+
+	// 3. disablePassthrough full error matrix: permanent dead/gone/short-read errors skip cleanly (nil);
+	// unconfirmed zero-sleep 0xffff (possible FLR during lock wait), cancel, and EACCES return errors to requeue.
+	cases := []struct {
+		name      string
+		ok        bool
+		err       error
+		wantError bool
+	}{
+		{name: "unconfirmed_zero_sleep_0xffff_requeues", ok: false, err: nil, wantError: true},
+		{name: "enoent", ok: false, err: os.ErrNotExist, wantError: false},
+		{name: "enodev", ok: false, err: syscall.ENODEV, wantError: false},
+		{name: "eio", ok: false, err: syscall.EIO, wantError: false},
+		{name: "eof", ok: false, err: io.EOF, wantError: false},
+		{name: "unexpected_eof", ok: false, err: io.ErrUnexpectedEOF, wantError: false},
+		{name: "ctx_canceled", ok: false, err: context.Canceled, wantError: true},
+		{name: "ctx_deadline", ok: false, err: context.DeadlineExceeded, wantError: true},
+		{name: "eacces", ok: false, err: syscall.EACCES, wantError: true},
+	}
+	for _, tc := range cases {
+		t.Run("disablePassthrough_"+tc.name, func(t *testing.T) {
+			h.pciConfigCheckFn = func(_ context.Context, _ string, _ time.Duration) (bool, error) {
+				return tc.ok, tc.err
+			}
+			err := h.disablePassthrough(deadOrphanPD)
+			if tc.wantError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+
+	// 4. End-to-end OnRemove on a dead 0xffff card (using real disablePassthrough, no disablePassthroughFn mock):
+	// skips host unbind cleanly, removes device from plugin, stops empty plugin, and releases finalizer!
+	mh := &mockDeviceHandler{
+		groups:  map[string]string{"0000:04:00.0": "118"},
+		drivers: map[string]string{"0000:04:00.0": vfioPCIDriver},
+		vfioOK:  map[string]bool{"118": true},
+	}
+	deviceplugins.SetHandler(mh)
+	t.Cleanup(func() { deviceplugins.SetHandler(nil) })
+
+	dp, _, err := deviceplugins.Create(context.Background(), resName, deadOrphanPD, &v1beta1.PCIDeviceClaim{
+		Spec: v1beta1.PCIDeviceClaimSpec{Address: "0000:04:00.0"},
+	})
+	require.NoError(t, err)
+	h.devicePlugins[resName] = dp
+	h.addrToResource = map[string]string{"0000:04:00.0": resName}
+	h.pciConfigCheckFn = func(_ context.Context, _ string, _ time.Duration) (bool, error) {
+		return false, nil
+	}
+	now := v1.Now()
+	delClaim := &v1beta1.PCIDeviceClaim{
+		ObjectMeta: v1.ObjectMeta{
+			Name:              "node1-000004000",
+			DeletionTimestamp: &now,
+			OwnerReferences:   []v1.OwnerReference{{Kind: "PCIDevice", Name: deadOrphanPD.Name, UID: deadOrphanPD.UID}},
+		},
+		Spec: v1beta1.PCIDeviceClaimSpec{NodeName: "node1", Address: "0000:04:00.0"},
+	}
+	pdcCtl.cache.setClaims(delClaim)
+	// 4a. Codex R3 P2-2: Outer debounced check succeeds (healthy), then transient FLR 0xffff occurs
+	// during lock wait (inner zero-sleep check) -> OnRemove MUST return error to requeue WITHOUT
+	// removing plugin or releasing Claim finalizer!
+	h.pciConfigCheckFn = func(_ context.Context, _ string, retryDelay time.Duration) (bool, error) {
+		return retryDelay > 0, nil
+	}
+	_, err = h.OnRemove(delClaim.Name, delClaim)
+	require.Error(t, err, "OnRemove must requeue when inner zero-sleep check sees unconfirmed 0xffff after healthy outer check")
+	require.Contains(t, err.Error(), "requeuing for debounced confirmation")
+	require.Contains(t, h.devicePlugins, resName, "plugin must remain intact on requeue")
+
+	// 4b. When outer debounced check confirms dead 0xffff -> OnRemove skips host unbind cleanly,
+	// removes device from plugin, stops empty plugin, and releases finalizer!
+	h.pciConfigCheckFn = func(_ context.Context, _ string, _ time.Duration) (bool, error) {
+		return false, nil
+	}
+	_, err = h.OnRemove(delClaim.Name, delClaim)
+	require.NoError(t, err, "OnRemove on confirmed dead 0xffff card must return nil so Claim finalizer is released")
+	require.NotContains(t, h.devicePlugins, resName, "OnRemove must remove and stop empty plugin")
+	require.NotContains(t, h.addrToResource, "0000:04:00.0")
+	require.Equal(t, 0, dp.ActiveClaimCount())
+
+	// 5. attemptToEnablePassthrough refuses to touch sysfs when card is 0xffff and not bound to vfio-pci
+	// (host-independent via isBoundToDriverFn).
+	pdc := &v1beta1.PCIDeviceClaim{
+		ObjectMeta: v1.ObjectMeta{Name: "node1-000004000"},
+		Spec:       v1beta1.PCIDeviceClaimSpec{NodeName: "node1", Address: "0000:04:00.0"},
+	}
+	err = h.attemptToEnablePassthrough(deadOrphanPD, pdc)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "fallen off PCIe bus")
 }
