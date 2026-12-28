@@ -109,12 +109,16 @@ func (vm *vmPCIMutator) generatePatch(vmObj *kubevirtv1.VirtualMachine) (types.P
 			return nil, fmt.Errorf("error looking up pcidevice %s from cache: %v", v.Name, err)
 		}
 
+		pciDevicesInVM = append(pciDevicesInVM, v.Name)
+		if pciDeviceObj.Status.IOMMUGroup == "" {
+			continue
+		}
+
 		pciDevices, err := vm.deviceCache.GetByIndex(IommuGroupByNode, fmt.Sprintf("%s-%s", pciDeviceObj.Status.NodeName, pciDeviceObj.Status.IOMMUGroup))
 		if err != nil {
 			logrus.Errorf("error looking up pcidevices for vm %s: %v", v.Name, err)
 			return nil, fmt.Errorf("error lookup up pcidevices: %v", err)
 		}
-		pciDevicesInVM = append(pciDevicesInVM, v.Name)
 		for _, v := range pciDevices {
 			possiblePCIDeviceRequirement = append(possiblePCIDeviceRequirement, pciDeviceWithOwners{
 				device: v,

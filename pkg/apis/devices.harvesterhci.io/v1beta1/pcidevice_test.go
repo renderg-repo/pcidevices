@@ -223,3 +223,24 @@ func Test_trimResourceName(t *testing.T) {
 		assert.Equal(tt.want, resourceName, fmt.Sprintf("expected resourceName did not match specified for case: %s", tt.name))
 	}
 }
+
+func TestExtractVendorNameFromBracketsAndUpdateClearsMissingIOMMU(t *testing.T) {
+	require.Equal(t, "Acme", extractVendorNameFromBrackets("Acme [Unclosed Bracket"))
+	require.Equal(t, "AMD", extractVendorNameFromBrackets("Advanced Micro Devices, Inc. [AMD/ATI]"))
+
+	dev := &pci.Device{
+		Address:  "0000:04:00.0",
+		Vendor:   &pcidb.Vendor{ID: "10de", Name: "NVIDIA [Unclosed"},
+		Product:  &pcidb.Product{ID: "2204", Name: "GA102 [GeForce RTX 3090]"},
+		Class:    &pcidb.Class{ID: "03", Name: "Display controller"},
+		Subclass: &pcidb.Subclass{ID: "00", Name: "VGA compatible controller"},
+		Driver:   "vfio-pci",
+	}
+	status := PCIDeviceStatus{IOMMUGroup: "118"}
+	status.Update(dev, "node1", map[string]int{})
+	require.Equal(t, "", status.IOMMUGroup, "missing IOMMU group must clear stale status.IOMMUGroup")
+	require.Equal(t, "nvidia.com/GA102_GEFORCE_RTX_3090", status.ResourceName)
+
+	status.Update(dev, "node1", map[string]int{"0000:04:00.0": 114})
+	require.Equal(t, "114", status.IOMMUGroup)
+}

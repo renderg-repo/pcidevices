@@ -29,6 +29,7 @@ type Handler struct {
 	vlanConfigCache         ctlnetworkv1beta1.VlanConfigCache
 	sriovNetworkDeviceCache ctl.SRIOVNetworkDeviceCache
 	skipAddresses           []string
+	groupPathsFn            func() ([]string, error)
 }
 
 func NewHandler(client ctl.PCIDeviceClient, pci *ghw.PCIInfo, nodeCache ctlcorev1.NodeCache,
@@ -40,96 +41,125 @@ func NewHandler(client ctl.PCIDeviceClient, pci *ghw.PCIInfo, nodeCache ctlcorev
 		vlanConfigCache:         vlanConfigCache,
 		sriovNetworkDeviceCache: sriovNetworkDeviceCache,
 		skipAddresses:           skipAddresses,
+		groupPathsFn:            iommu.GroupPaths,
 	}
 }
 
-func (h *Handler) ReconcilePCIDevices(nodename string) error {
-	// Build up the IOMMU group map
-	iommuGroupPaths, err := iommu.GroupPaths()
+// ReconcilePCIDevices reconciles all local PCI devices, continuing past single-device errors and
+// reporting their PCI addresses in failedAddrs so healthy devices still refresh their IOMMU groups.
+func (h *Handler) ReconcilePCIDevices(nodename string) (map[string]bool, error) {
+	if h.pci == nil || len(h.pci.Devices) == 0 {
+		return nil, fmt.Errorf("no PCI devices discovered on node %s", nodename)
+	}
+	groupPathsFn := h.groupPathsFn
+	if groupPathsFn == nil {
+		groupPathsFn = iommu.GroupPaths
+	}
+	iommuGroupPaths, err := groupPathsFn()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	iommuGroupMap := iommu.GroupMapForPCIDevices(iommuGroupPaths)
 
-	commonLabels := map[string]string{"nodename": nodename} // label
-	var setOfRealPCIAddrs = make(map[string]bool)
+	commonLabels := map[string]string{"nodename": nodename}
+	seenCRNames := make(map[string]bool)
+	failedAddrs := make(map[string]bool)
+	totalDevices := 0
+	succeededDevices := 0
+	var firstErr error
+	recordDevErr := func(addr string, devErr error) {
+		failedAddrs[addr] = true
+		if firstErr == nil {
+			firstErr = devErr
+		}
+	}
+
 	for _, dev := range h.pci.Devices {
-		if !containsString(h.skipAddresses, dev.Address) {
-			setOfRealPCIAddrs[dev.Address] = true
-			name := v1beta1.PCIDeviceNameForHostname(dev.Address, nodename)
-			// Check if device is stored
-			devCR, err := h.client.Get(name, metav1.GetOptions{})
+		if containsString(h.skipAddresses, dev.Address) {
+			continue
+		}
+		totalDevices++
+		name := v1beta1.PCIDeviceNameForHostname(dev.Address, nodename)
+		seenCRNames[name] = true
+		devCR, err := h.client.Get(name, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				logrus.Infof("[PCIDeviceController] Device %s does not exist", name)
 
-			if err != nil {
-				if apierrors.IsNotFound(err) {
-					logrus.Infof("[PCIDeviceController] Device %s does not exist", name)
+				pdToCreate := v1beta1.NewPCIDeviceForHostname(dev, nodename)
+				logrus.Infof("Creating PCI Device: %s\n", pdToCreate.Name)
 
-					// Create the PCIDevice CR if it doesn't exist
-					var pdToCreate v1beta1.PCIDevice = v1beta1.NewPCIDeviceForHostname(dev, nodename)
-					logrus.Infof("Creating PCI Device: %s\n", pdToCreate.Name)
-
-					logrus.Debugf("querying sriov network device ownership for pcidevice: %s", pdToCreate.Name)
-					commonLabels, err = h.QuerySRIOVNetworkDeviceOwnership(pdToCreate, commonLabels)
-					if err != nil {
-						return err
-					}
-					pdToCreate.Labels = commonLabels
-					devCR, err = h.client.Create(&pdToCreate)
-					if err != nil {
-						logrus.Errorf("[PCIDeviceController] Failed to create PCI Device: %v", err)
-						return err
-					}
-				} else {
-					logrus.Errorf("[PCIDeviceController] error fetching device %s: %v", name, err)
-					return err
+				logrus.Debugf("querying sriov network device ownership for pcidevice: %s", pdToCreate.Name)
+				devLabels := map[string]string{"nodename": nodename}
+				devLabels, err = h.QuerySRIOVNetworkDeviceOwnership(pdToCreate, devLabels)
+				if err != nil {
+					logrus.Errorf("[PCIDeviceController] Failed to query SRIOV ownership for %s: %v", name, err)
+					recordDevErr(dev.Address, err)
+					continue
 				}
-
-			}
-
-			devCopy := devCR.DeepCopy()
-
-			// during reboot if the device driver has changed back from vfio, then update the CRD
-			// to correct driver in use. This will ensure that the original driver is correctly updated on device
-			// the PCIDeviceClaim checks for driver to identify if a rebind is needed on reboot
-			if devCopy.Status.KernelDriverInUse != dev.Driver {
-				devCopy.Status.KernelDriverInUse = dev.Driver
-			}
-			// Update only modifies the status, no need to update the main object
-			devCopy.Status.Update(dev, nodename, iommuGroupMap) // update the in-memory CR with the current PCI info
-			_, err = h.client.UpdateStatus(devCopy)
-			if err != nil {
-				logrus.Errorf("[PCIDeviceController] Failed to update status sub-resource: %v", err)
-				return err
+				pdToCreate.Labels = devLabels
+				devCR, err = h.client.Create(&pdToCreate)
+				if err != nil {
+					logrus.Errorf("[PCIDeviceController] Failed to create PCI Device %s: %v", name, err)
+					recordDevErr(dev.Address, err)
+					continue
+				}
+			} else {
+				logrus.Errorf("[PCIDeviceController] error fetching device %s: %v", name, err)
+				recordDevErr(dev.Address, err)
+				continue
 			}
 		}
 
+		devCopy := devCR.DeepCopy()
+		if devCopy.Status.KernelDriverInUse != dev.Driver {
+			devCopy.Status.KernelDriverInUse = dev.Driver
+		}
+		devCopy.Status.Update(dev, nodename, iommuGroupMap)
+		_, err = h.client.UpdateStatus(devCopy)
+		if err != nil {
+			logrus.Errorf("[PCIDeviceController] Failed to update status sub-resource for %s: %v", name, err)
+			recordDevErr(dev.Address, err)
+			continue
+		}
+		succeededDevices++
 	}
 
-	// remove non-existent devices
-	selector := labels.SelectorFromValidatedSet(commonLabels)
+	// If every device failed (e.g., apiserver 503 on startup), return nil failedAddrs so
+	// initial sync barrier does not prematurely burn its one-shot completion.
+	if totalDevices > 0 && succeededDevices == 0 {
+		return nil, firstErr
+	}
 
+	// remove non-existent devices using canonical CR name so newly created CRs whose
+	// initial UpdateStatus failed (Status.Address == "") are never deleted.
+	selector := labels.SelectorFromValidatedSet(commonLabels)
 	pdList, err := h.client.List(metav1.ListOptions{LabelSelector: selector.String()})
 	if err != nil {
 		logrus.Errorf("[PCIDeviceController] error listing devices for node %s: %v", nodename, err)
-		return err
+		if firstErr == nil {
+			firstErr = err
+		}
+		return failedAddrs, firstErr
 	}
 
 	var deleteList []v1beta1.PCIDevice
-
 	for _, v := range pdList.Items {
-		if ok := setOfRealPCIAddrs[v.Status.Address]; !ok {
+		if !seenCRNames[v.Name] {
 			deleteList = append(deleteList, v)
 		}
 	}
 
 	for _, v := range deleteList {
 		if err := h.client.Delete(v.Name, &metav1.DeleteOptions{}); err != nil {
-			logrus.Errorf("[PCIDeviceController] Faield to delete non existent device: %s on node %s", v.Name, v.Status.NodeName)
-			return err
+			logrus.Errorf("[PCIDeviceController] Failed to delete non existent device: %s on node %s: %v", v.Name, v.Status.NodeName, err)
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 
-	return nil
+	return failedAddrs, firstErr
 }
 
 func containsString(elements []string, element string) bool {

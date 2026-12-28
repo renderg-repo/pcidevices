@@ -310,3 +310,56 @@ func Test_VMWithoutValidDeviceName(t *testing.T) {
 	assert.NoError(err, "expect no error while creation of patch")
 	assert.Len(patchOps, 0, "expected no patch operation to be generated")
 }
+
+func TestEmptyIOMMUGroupIndexerAndMutatorDoNotFanOut(t *testing.T) {
+	noGroupDev1 := &devicesv1beta1.PCIDevice{
+		ObjectMeta: metav1.ObjectMeta{Name: "node1-nogroup1"},
+		Status: devicesv1beta1.PCIDeviceStatus{
+			Address: "0000:0a:00.0", NodeName: "node1", ResourceName: "fake.com/ng1", IOMMUGroup: "",
+		},
+	}
+	noGroupDev2 := &devicesv1beta1.PCIDevice{
+		ObjectMeta: metav1.ObjectMeta{Name: "node1-nogroup2"},
+		Status: devicesv1beta1.PCIDeviceStatus{
+			Address: "0000:0b:00.0", NodeName: "node1", ResourceName: "fake.com/ng2", IOMMUGroup: "",
+		},
+	}
+	noGroupClaim1 := &devicesv1beta1.PCIDeviceClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "node1-nogroup1"},
+		Spec:       devicesv1beta1.PCIDeviceClaimSpec{UserName: "admin", NodeName: "node1", Address: "0000:0a:00.0"},
+	}
+
+	keys, err := iommuGroupByNodeName(noGroupDev1)
+	require.NoError(t, err)
+	require.Nil(t, keys, "empty IOMMUGroup must not be indexed under '<node>-'")
+
+	keysNonEmpty, err := iommuGroupByNodeName(node1dev1)
+	require.NoError(t, err)
+	require.Equal(t, []string{"node1-89"}, keysNonEmpty)
+
+	fakeClient := fake.NewSimpleClientset(noGroupDev1, noGroupDev2, noGroupClaim1)
+	vmPCIMutator := &vmPCIMutator{
+		deviceCache:    fakeclients.PCIDevicesCache(fakeClient.DevicesV1beta1().PCIDevices),
+		pciClaimCache:  fakeclients.PCIDeviceClaimsCache(fakeClient.DevicesV1beta1().PCIDeviceClaims),
+		pciClaimClient: fakeclients.PCIDeviceClaimsClient(fakeClient.DevicesV1beta1().PCIDeviceClaims),
+	}
+	vm := &kubevirtv1.VirtualMachine{
+		ObjectMeta: metav1.ObjectMeta{Name: "vm-empty-group", Namespace: "default"},
+		Spec: kubevirtv1.VirtualMachineSpec{
+			Template: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
+				Spec: kubevirtv1.VirtualMachineInstanceSpec{
+					Domain: kubevirtv1.DomainSpec{
+						Devices: kubevirtv1.Devices{
+							HostDevices: []kubevirtv1.HostDevice{
+								{Name: noGroupDev1.Name, DeviceName: noGroupDev1.Status.ResourceName},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	patchOps, err := vmPCIMutator.generatePatch(vm)
+	require.NoError(t, err)
+	require.Empty(t, patchOps, "empty IOMMUGroup must not pull unrelated empty-group devices into VM")
+}

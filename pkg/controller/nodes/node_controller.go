@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"sync"
 	"time"
 
 	"github.com/jaypipes/ghw"
 	ctlcorev1 "github.com/rancher/wrangler/pkg/generated/controllers/core/v1"
+	"github.com/sirupsen/logrus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -47,6 +49,13 @@ type handler struct {
 	usbCtl                   ctl.USBDeviceController
 	usbClaimCtl              ctl.USBDeviceClaimController
 	virtClient               kubecli.KubevirtClient
+	syncGate                 *config.InitialSyncGate
+	orphanCleanupFn          func() func(ctx context.Context, failedAddrs map[string]bool)
+	initialSyncOnce          sync.Once
+	pciListFn                func() (*ghw.PCIInfo, error)
+	reconcilePCIFn           func(nodeName string, pci *ghw.PCIInfo, skipAddresses []string) (map[string]bool, error)
+	skipManagedNICFn         func(nodeName string) ([]string, error)
+	postPCIReconcileFn       func() error
 }
 
 const (
@@ -85,6 +94,8 @@ func Register(ctx context.Context, management *config.FactoryManager) error {
 		usbCtl:                   usbCtl,
 		usbClaimCtl:              usbClaimCtl,
 		virtClient:               virtClient,
+		syncGate:                 management.InitialSyncGate,
+		orphanCleanupFn:          func() func(context.Context, map[string]bool) { return management.RunOrphanCleanup },
 	}
 
 	nodeCtl.OnChange(ctx, reconcilePCIDevices, h.reconcileNodeDevices)
@@ -96,12 +107,21 @@ func (h *handler) reconcileNodeDevices(name string, node *v1beta1.Node) (*v1beta
 		return node, nil
 	}
 
-	pci, err := ghw.PCI()
+	pciListFn := h.pciListFn
+	if pciListFn == nil {
+		pciListFn = func() (*ghw.PCIInfo, error) { return ghw.PCI() }
+	}
+	pci, err := pciListFn()
 	if err != nil {
 		return node, fmt.Errorf("error listing pcidevices: %v", err)
 	}
 
-	skipAddresses, err := nichelper.IdentifyHarvesterManagedNIC(h.nodeName, h.coreNodeCache, h.vlanConfigCache)
+	var skipAddresses []string
+	if h.skipManagedNICFn != nil {
+		skipAddresses, err = h.skipManagedNICFn(h.nodeName)
+	} else {
+		skipAddresses, err = nichelper.IdentifyHarvesterManagedNIC(h.nodeName, h.coreNodeCache, h.vlanConfigCache)
+	}
 	if err != nil {
 		return node, fmt.Errorf("error identifying management nics: %v", err)
 	}
@@ -109,10 +129,28 @@ func (h *handler) reconcileNodeDevices(name string, node *v1beta1.Node) (*v1beta
 	pciBridgeAddresses := pcidevice.IdentifyPCIBridgeDevices(pci)
 	skipAddresses = append(skipAddresses, pciBridgeAddresses...)
 
-	pciHandler := pcidevice.NewHandler(h.pciDeviceClient, pci, h.coreNodeCache, h.vlanConfigCache, h.sriovNetworkDeviceCache, skipAddresses)
-	err = pciHandler.ReconcilePCIDevices(h.nodeName)
+	var failedAddrs map[string]bool
+	if h.reconcilePCIFn != nil {
+		failedAddrs, err = h.reconcilePCIFn(h.nodeName, pci, skipAddresses)
+	} else {
+		pciHandler := pcidevice.NewHandler(h.pciDeviceClient, pci, h.coreNodeCache, h.vlanConfigCache, h.sriovNetworkDeviceCache, skipAddresses)
+		failedAddrs, err = pciHandler.ReconcilePCIDevices(h.nodeName)
+	}
+	if failedAddrs != nil {
+		h.completeInitialSync(failedAddrs)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("error reconciling pcidevices for node %s: %v", h.nodeName, err)
+	}
+
+	if h.postPCIReconcileFn != nil {
+		if err := h.postPCIReconcileFn(); err != nil {
+			return nil, err
+		}
+		if h.nodeCtl != nil {
+			h.nodeCtl.EnqueueAfter(name, defaultRequeuePeriod)
+		}
+		return node, nil
 	}
 
 	// additional steps for sriov reconcile
@@ -139,6 +177,59 @@ func (h *handler) reconcileNodeDevices(name string, node *v1beta1.Node) (*v1beta
 
 	h.nodeCtl.EnqueueAfter(name, defaultRequeuePeriod)
 	return node, err
+}
+
+func (h *handler) completeInitialSync(failedAddrs map[string]bool) {
+	if h.syncGate != nil {
+		orphanCtx, ok := h.syncGate.TryBeginOrphanCleanup(h.ctx)
+		if !ok {
+			return
+		}
+		finished := false
+		defer func() {
+			if !finished {
+				h.syncGate.FinishOrphanCleanupAndMarkReady()
+			}
+		}()
+		if h.orphanCleanupFn != nil {
+			if cleanup := h.orphanCleanupFn(); cleanup != nil {
+				cleanup(orphanCtx, failedAddrs)
+			}
+		}
+		h.syncGate.FinishOrphanCleanupAndMarkReady()
+		finished = true
+		EnqueueLocalPCIDeviceClaims(h.pciDeviceClaimController, h.nodeName)
+		return
+	}
+	h.initialSyncOnce.Do(func() {
+		if h.orphanCleanupFn != nil {
+			if cleanup := h.orphanCleanupFn(); cleanup != nil {
+				ctx := h.ctx
+				if ctx == nil {
+					ctx = context.Background()
+				}
+				cleanup(ctx, failedAddrs)
+			}
+		}
+		EnqueueLocalPCIDeviceClaims(h.pciDeviceClaimController, h.nodeName)
+	})
+}
+
+// EnqueueLocalPCIDeviceClaims re-enqueues all cached PCIDeviceClaims belonging to nodeName.
+func EnqueueLocalPCIDeviceClaims(pdcCtl ctl.PCIDeviceClaimController, nodeName string) {
+	if pdcCtl == nil || nodeName == "" {
+		return
+	}
+	claims, err := pdcCtl.Cache().List(labels.Everything())
+	if err != nil {
+		logrus.Warnf("failed to list cached PCIDeviceClaims for node %s re-enqueue: %v", nodeName, err)
+		return
+	}
+	for _, pdc := range claims {
+		if pdc != nil && pdc.Spec.NodeName == nodeName {
+			pdcCtl.Enqueue(pdc.Name)
+		}
+	}
 }
 
 func SetupNodeObjects(nodeCtl ctl.NodeController) error {

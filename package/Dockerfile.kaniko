@@ -1,0 +1,27 @@
+# syntax=docker/dockerfile:1.7.0
+
+FROM golang:1.22 AS builder
+
+ARG GOPROXY=https://proxy.golang.org,https://goproxy.cn,direct
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+
+ENV GOPROXY=${GOPROXY}
+ENV CGO_ENABLED=0
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o /out/pcidevices .
+
+FROM registry.suse.com/bci/bci-base:15.5
+# awk is needed by sriov-manage utility from nvidia to perform gpu management
+
+RUN zypper -n install pciutils which curl ethtool awk
+
+COPY package/pci.ids /usr/share/hwdata/pci.ids
+ENV PCIDB_PATH=/usr/share/hwdata/pci.ids
+COPY --from=builder /out/pcidevices /bin/pcidevices
+ENTRYPOINT ["pcidevices"]

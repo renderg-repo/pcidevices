@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	ctlnetwork "github.com/harvester/harvester-network-controller/pkg/generated/controllers/network.harvesterhci.io"
@@ -12,12 +13,14 @@ import (
 	ctlcore "github.com/rancher/wrangler/pkg/generated/controllers/core"
 	"github.com/rancher/wrangler/pkg/generic"
 	"github.com/rancher/wrangler/pkg/start"
+	"github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/workqueue"
 	"kubevirt.io/client-go/kubecli"
 
+	"github.com/harvester/pcidevices/pkg/apis/devices.harvesterhci.io/v1beta1"
 	"github.com/harvester/pcidevices/pkg/config"
 	"github.com/harvester/pcidevices/pkg/controller/gpudevice"
 	"github.com/harvester/pcidevices/pkg/controller/nodecleanup"
@@ -26,9 +29,12 @@ import (
 	"github.com/harvester/pcidevices/pkg/controller/sriovdevice"
 	"github.com/harvester/pcidevices/pkg/crd"
 	ctldevices "github.com/harvester/pcidevices/pkg/generated/controllers/devices.harvesterhci.io"
+	v1beta1ctl "github.com/harvester/pcidevices/pkg/generated/controllers/devices.harvesterhci.io/v1beta1"
 	ctlkubevirt "github.com/harvester/pcidevices/pkg/generated/controllers/kubevirt.io"
 	"github.com/harvester/pcidevices/pkg/webhook"
 )
+
+const initialSyncFallbackTimeout = 30 * time.Second
 
 func Setup(ctx context.Context, cfg *rest.Config, _ *runtime.Scheme) error {
 	err := crd.Create(ctx, cfg)
@@ -113,6 +119,14 @@ func Setup(ctx context.Context, cfg *rest.Config, _ *runtime.Scheme) error {
 		return fmt.Errorf("error starting controllers :%v", err)
 	}
 
+	startInitialSyncFallbackTimer(
+		ctx,
+		management.InitialSyncGate,
+		deviceFactory.Devices().V1beta1().PCIDeviceClaim(),
+		os.Getenv(v1beta1.NodeEnvVarName),
+		initialSyncFallbackTimeout,
+	)
+
 	// setup/delete node objects //
 	if err := nodes.SetupNodeObjects(nodeCtl); err != nil {
 		return fmt.Errorf("error setting up node object: %v", err)
@@ -125,4 +139,32 @@ func Setup(ctx context.Context, cfg *rest.Config, _ *runtime.Scheme) error {
 
 	<-ctx.Done()
 	return nil
+}
+
+// startInitialSyncFallbackTimer opens the startup gate after timeout without running orphan cleanup.
+func startInitialSyncFallbackTimer(
+	ctx context.Context,
+	gate *config.InitialSyncGate,
+	pdcCtl v1beta1ctl.PCIDeviceClaimController,
+	nodeName string,
+	timeout time.Duration,
+) {
+	if gate == nil {
+		return
+	}
+	go func() {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-gate.ReadyCh():
+			return
+		case <-timer.C:
+			if gate.MarkReadyFallback() {
+				logrus.Errorf("initial PCIDevice sync timed out after %s on node %s; opening gate without orphan cleanup", timeout, nodeName)
+				nodes.EnqueueLocalPCIDeviceClaims(pdcCtl, nodeName)
+			}
+		}
+	}()
 }

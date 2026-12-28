@@ -52,3 +52,7 @@ affinity: {}
 
 # enable debug logging for pcidevices controller
 debug: false
+
+# optional ConfigMap containing custom pci.ids additions (key: custom.ids)
+customPciIds:
+  configMapName: ""

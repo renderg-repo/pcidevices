@@ -24,18 +24,28 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 	"kubevirt.io/client-go/log"
+	"kubevirt.io/kubevirt/pkg/util"
+)
+
+const (
+	hostProc1Root              = "/host/proc/1/root"
+	DefaultPCIBasePath         = "/sys/bus/pci/devices"
+	DefaultPCIConfigRetryDelay = 250 * time.Millisecond
 )
 
 type DeviceHandler interface {
@@ -43,14 +53,54 @@ type DeviceHandler interface {
 	GetDeviceDriver(basepath string, pciAddress string) (string, error)
 	GetDeviceNumaNode(basepath string, pciAddress string) (numaNode int)
 	GetDevicePCIID(basepath string, pciAddress string) (string, error)
+	CharDeviceExists(path string) bool
+	// CheckPCIConfigHealthy reads PCI config space header vendor ID (bytes 0..1).
+	// Returns (true, nil) for a valid vendor ID, (false, nil) for 0xffff/0x0000
+	// (device fallen off PCIe bus / Completer Abort), and (false, err) on I/O errors.
+	CheckPCIConfigHealthy(basepath string, pciAddress string) (bool, error)
 }
 
 type DeviceUtilsHandler struct{}
 
-var Handler DeviceHandler
+var (
+	defaultDeviceHandler DeviceHandler = &DeviceUtilsHandler{}
+	handlerMu            sync.RWMutex
+	handlerOverride      DeviceHandler
+)
 
-// getDeviceIOMMUGroup gets devices iommu_group
-// e.g. /sys/bus/pci/devices/0000\:65\:00.0/iommu_group -> ../../../../../kernel/iommu_groups/45
+// getHandler returns the active DeviceHandler safely without racing on a global mutable variable.
+func getHandler() DeviceHandler {
+	handlerMu.RLock()
+	h := handlerOverride
+	handlerMu.RUnlock()
+	if h != nil {
+		return h
+	}
+	return defaultDeviceHandler
+}
+
+// SetHandler overrides the default DeviceHandler (primarily for tests); pass nil to restore default.
+func SetHandler(h DeviceHandler) {
+	handlerMu.Lock()
+	handlerOverride = h
+	handlerMu.Unlock()
+}
+
+// resolveDefaultDeviceRoot prefers /host/proc/1/root when its /dev directory exists (host /proc mounted
+// at /host/proc without hostPID), falling back to util.HostRootMount otherwise.
+func resolveDefaultDeviceRoot() string {
+	return resolveDefaultDeviceRootWithCheck(hostProc1Root, util.HostRootMount)
+}
+
+func resolveDefaultDeviceRootWithCheck(preferredRoot, fallbackRoot string) string {
+	if fi, err := os.Stat(filepath.Join(preferredRoot, "dev")); err == nil && fi.IsDir() {
+		return preferredRoot
+	}
+	return fallbackRoot
+}
+
+// GetDeviceIOMMUGroup gets a device's live iommu_group from sysfs.
+// e.g. /sys/bus/pci/devices/0000:65:00.0/iommu_group -> ../../../../../kernel/iommu_groups/45
 func (h *DeviceUtilsHandler) GetDeviceIOMMUGroup(basepath string, pciAddress string) (string, error) {
 	iommuLink := filepath.Join(basepath, pciAddress, "iommu_group")
 	iommuPath, err := os.Readlink(iommuLink)
@@ -62,7 +112,7 @@ func (h *DeviceUtilsHandler) GetDeviceIOMMUGroup(basepath string, pciAddress str
 	return iommuGroup, nil
 }
 
-// gets device driver
+// GetDeviceDriver gets a device's live bound kernel driver from sysfs.
 func (h *DeviceUtilsHandler) GetDeviceDriver(basepath string, pciAddress string) (string, error) {
 	driverLink := filepath.Join(basepath, pciAddress, "driver")
 	driverPath, err := os.Readlink(driverLink)
@@ -112,10 +162,114 @@ func (h *DeviceUtilsHandler) GetDevicePCIID(basepath string, pciAddress string) 
 	return "", fmt.Errorf("no pci_id is found")
 }
 
-func initHandler() {
-	if Handler == nil {
-		Handler = &DeviceUtilsHandler{}
+// CharDeviceExists reports whether path exists and is a character device node.
+func (h *DeviceUtilsHandler) CharDeviceExists(path string) bool {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false
 	}
+	return fi.Mode()&os.ModeCharDevice != 0
+}
+
+// CheckPCIConfigHealthy reads bytes 0..1 (PCI Vendor ID) from <basepath>/<pciAddress>/config.
+func (h *DeviceUtilsHandler) CheckPCIConfigHealthy(basepath string, pciAddress string) (bool, error) {
+	cfgPath := filepath.Join(basepath, pciAddress, "config")
+	f, err := os.Open(cfgPath)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+
+	var hdr [2]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return false, err
+	}
+	vendorID := binary.LittleEndian.Uint16(hdr[:])
+	if vendorID == 0xffff || vendorID == 0x0000 {
+		return false, nil
+	}
+	return true, nil
+}
+
+// CheckPCIConfigAccessibleWithRetry checks PCI config space liveness using the active DeviceHandler,
+// retrying once after retryDelay on invalid vendor ID (0xffff/0x0000) to filter transient PCIe FLR.
+func CheckPCIConfigAccessibleWithRetry(
+	ctx context.Context,
+	basepath string,
+	pciAddress string,
+	retryDelay time.Duration,
+) (bool, error) {
+	ok, _, err := checkPCIConfigWithRetry(ctx, nil, getHandler(), basepath, pciAddress, retryDelay)
+	return ok, err
+}
+
+func checkPCIConfigWithRetry(
+	ctx context.Context,
+	stopCh <-chan struct{},
+	h DeviceHandler,
+	basepath string,
+	pciAddress string,
+	retryDelay time.Duration,
+) (bool, bool, error) {
+	if h == nil {
+		h = getHandler()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	checkCanceled := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if stopCh != nil && IsChanClosed(stopCh) {
+			return context.Canceled
+		}
+		return nil
+	}
+	if err := checkCanceled(); err != nil {
+		return false, false, err
+	}
+
+	ok, err := h.CheckPCIConfigHealthy(basepath, pciAddress)
+	if cerr := checkCanceled(); cerr != nil {
+		return false, false, cerr
+	}
+	if ok || err != nil {
+		return ok, false, err
+	}
+	if retryDelay <= 0 {
+		return false, false, nil
+	}
+
+	timer := time.NewTimer(retryDelay)
+	select {
+	case <-ctx.Done():
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		return false, false, ctx.Err()
+	case <-stopCh:
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		return false, false, context.Canceled
+	case <-timer.C:
+	}
+
+	if err := checkCanceled(); err != nil {
+		return false, true, err
+	}
+	ok, err = h.CheckPCIConfigHealthy(basepath, pciAddress)
+	if cerr := checkCanceled(); cerr != nil {
+		return false, true, cerr
+	}
+	return ok, true, err
 }
 
 func waitForGRPCServer(ctx context.Context, socketPath string, timeout time.Duration) error {
@@ -134,8 +288,9 @@ func gRPCConnect(existingCtx context.Context, socketPath string, timeout time.Du
 	c, err := grpc.DialContext(ctx, socketPath,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithBlock(),
-		grpc.WithContextDialer(func(_ context.Context, addr string) (net.Conn, error) {
-			return net.DialTimeout("unix", addr, timeout)
+		grpc.WithContextDialer(func(dialCtx context.Context, addr string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(dialCtx, "unix", addr)
 		}),
 	)
 
@@ -158,7 +313,7 @@ func IsChanClosed(ch <-chan struct{}) bool {
 
 func formatVFIODeviceSpecs(devID string) []*v1beta1.DeviceSpec {
 	// always add /dev/vfio/vfio device as well
-	devSpecs := make([]*v1beta1.DeviceSpec, 0)
+	devSpecs := make([]*v1beta1.DeviceSpec, 0, 2)
 	devSpecs = append(devSpecs, &v1beta1.DeviceSpec{
 		HostPath:      vfioMount,
 		ContainerPath: vfioMount,
